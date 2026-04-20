@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { fetchServices } from '../api/health'
+import { fetchServices, type ServicesResponse } from '../api/health'
 import ServiceCard from './ServiceCard'
 import StatusBanner from './StatusBanner'
 
@@ -14,7 +14,7 @@ function SkeletonCard() {
 }
 
 export default function Dashboard() {
-  const { data, isLoading, isError, dataUpdatedAt } = useQuery({
+  const { data, isLoading, isError, dataUpdatedAt } = useQuery<ServicesResponse, Error>({
     queryKey: ['services'],
     queryFn: fetchServices,
     refetchInterval: 10_000,
@@ -22,59 +22,44 @@ export default function Dashboard() {
     retryDelay: 2000,
   })
 
-  const services  = data?.services ?? []
+  const services = data?.services ?? []
   const timestamp = dataUpdatedAt
     ? new Date(dataUpdatedAt).toLocaleTimeString('en-GB', { hour12: false })
     : '—'
 
   return (
     <div className="min-h-full flex flex-col">
-      {/* ── Top bar ── */}
       <header
         className="border-b px-6 py-4 flex items-center gap-3"
         style={{ borderColor: 'var(--color-dtwo-border)' }}
       >
         <div>
           <h1 className="text-lg font-bold tracking-tight">DTWO</h1>
-          <p
-            className="text-xs"
-            style={{ color: 'var(--color-dtwo-muted)' }}
-          >
+          <p className="text-xs" style={{ color: 'var(--color-dtwo-muted)' }}>
             Digital-Twin Warehouse Optimization
           </p>
         </div>
       </header>
 
-      {/* ── Main content ── */}
       <main className="flex-1 px-6 py-6 flex flex-col gap-6 max-w-4xl w-full mx-auto">
-        {/* Banner */}
         {isError ? (
-          <div className="banner-error">
-            ✗ Cannot reach API — is Docker running?
-          </div>
+          <div className="banner-error">✗ Cannot reach API — is Docker running?</div>
         ) : (
           <StatusBanner services={services} isLoading={isLoading} />
         )}
 
-        {/* Service grid */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           {isLoading
-            ? Array.from({ length: 4 }).map((_, i) => (
-                <SkeletonCard key={i} />
-              ))
-            : services.map(svc => (
-                <ServiceCard key={svc.name} {...svc} />
-              ))
-          }
+            ? Array.from({ length: 4 }).map((_, index) => <SkeletonCard key={index} />)
+            : services.map((service) => <ServiceCard key={service.name} {...service} />)}
         </div>
       </main>
 
-      {/* ── Footer ── */}
       <footer
         className="border-t px-6 py-3 flex items-center justify-between text-xs"
         style={{
           borderColor: 'var(--color-dtwo-border)',
-          color: 'var(--color-dtwo-muted)'
+          color: 'var(--color-dtwo-muted)',
         }}
       >
         <span>Last updated: {timestamp} UTC</span>

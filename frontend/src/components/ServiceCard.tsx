@@ -1,37 +1,40 @@
-import { Database, Server, Cpu, Monitor } from 'lucide-react'
+import { Cpu, Database, Monitor, Server } from 'lucide-react'
+import type { Service, ServiceIcon, ServiceStatus } from '../api/health'
 
-const ICONS = {
+const ICONS: Record<ServiceIcon, typeof Server> = {
   database: Database,
-  server:   Server,
-  cpu:      Cpu,
-  monitor:  Monitor,
+  server: Server,
+  cpu: Cpu,
+  monitor: Monitor,
 }
 
-const STATUS_CONFIG = {
+const STATUS_CONFIG: Record<
+  ServiceStatus,
+  { dot: string; label: string; text: string }
+> = {
   ok: {
-    dot:   'status-dot status-dot-ok',
+    dot: 'status-dot status-dot-ok',
     label: 'status-label-ok',
-    text:  'Operational',
+    text: 'Operational',
   },
   error: {
-    dot:   'status-dot status-dot-error',
+    dot: 'status-dot status-dot-error',
     label: 'status-label-error',
-    text:  'Degraded',
+    text: 'Degraded',
   },
   loading: {
-    dot:   'status-dot status-dot-loading',
+    dot: 'status-dot status-dot-loading',
     label: 'status-label-loading',
-    text:  'Checking...',
+    text: 'Checking...',
   },
 }
 
-export default function ServiceCard({ name, icon, status, detail, version }) {
-  const Icon   = ICONS[icon] ?? Server
+export default function ServiceCard({ name, icon, status, detail, version }: Service) {
+  const Icon = ICONS[icon] ?? Server
   const config = STATUS_CONFIG[status] ?? STATUS_CONFIG.loading
 
   return (
     <div className="dtwo-card flex flex-col gap-3">
-      {/* Header row */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           <Icon
@@ -44,13 +47,11 @@ export default function ServiceCard({ name, icon, status, detail, version }) {
         <span className="version-badge">{version}</span>
       </div>
 
-      {/* Status row */}
       <div className="flex items-center gap-2">
         <span className={config.dot} />
         <span className={config.label}>{config.text}</span>
       </div>
 
-      {/* Detail text */}
       <p className="text-xs" style={{ color: 'var(--color-dtwo-muted)' }}>
         {detail}
       </p>
