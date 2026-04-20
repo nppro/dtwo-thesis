@@ -23,8 +23,9 @@ data/*.npy
 # Docker
 volumes/
 
-# Logs (keep directory, ignore log files)
-logs/*.log
+# Logs
+*.log
+logs/
 !logs/.gitkeep
 
 # Test artifacts
