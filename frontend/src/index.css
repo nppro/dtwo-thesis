@@ -1,0 +1,137 @@
+@import "tailwindcss";
+/* Tailwind v4 — single import replaces all @tailwind directives */
+
+/* ── DTWO Custom Theme ───────────────────────────────────────
+   Tailwind v4 uses @theme directive instead of tailwind.config.js
+   All custom values become CSS variables automatically
+──────────────────────────────────────────────────────────── */
+@theme {
+  /* Brand colors */
+  --color-dtwo-bg:          #0f1117;
+  --color-dtwo-surface:     #1a1f2e;
+  --color-dtwo-border:      #2d3748;
+  --color-dtwo-text:        #e2e8f0;
+  --color-dtwo-muted:       #718096;
+
+  /* Status colors */
+  --color-status-ok:        #48bb78;
+  --color-status-ok-dim:    #276749;
+  --color-status-error:     #fc8181;
+  --color-status-error-dim: #9b2c2c;
+  --color-status-warn:      #f6e05e;
+  --color-status-warn-dim:  #975a16;
+  --color-status-loading:   #a0aec0;
+
+  /* Typography */
+  --font-sans: ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, "JetBrains Mono", monospace;
+
+  /* Spacing extras */
+  --spacing-18: 4.5rem;
+  --spacing-88: 22rem;
+
+  /* Border radius extras */
+  --radius-card: 0.75rem;
+}
+
+/* ── Global Base Styles ──────────────────────────────────── */
+@layer base {
+  html, body, #root {
+    @apply h-full;
+    background-color: var(--color-dtwo-bg);
+    color: var(--color-dtwo-text);
+    font-family: var(--font-sans);
+  }
+  * {
+    box-sizing: border-box;
+  }
+}
+
+/* ── Custom Component Classes ────────────────────────────── */
+@layer components {
+  .dtwo-card {
+    @apply rounded-xl border p-5 transition-shadow duration-200;
+    background-color: var(--color-dtwo-surface);
+    border-color: var(--color-dtwo-border);
+  }
+  .dtwo-card:hover {
+    @apply shadow-lg;
+    border-color: var(--color-dtwo-muted);
+  }
+
+  .version-badge {
+    @apply text-xs font-mono px-2 py-0.5 rounded-full;
+    background-color: var(--color-dtwo-border);
+    color: var(--color-dtwo-muted);
+  }
+
+  .status-label-ok {
+    @apply text-xs font-semibold uppercase tracking-wide;
+    color: var(--color-status-ok);
+  }
+  .status-label-error {
+    @apply text-xs font-semibold uppercase tracking-wide;
+    color: var(--color-status-error);
+  }
+  .status-label-loading {
+    @apply text-xs font-semibold uppercase tracking-wide;
+    color: var(--color-status-loading);
+  }
+
+  .banner-ok {
+    @apply border-l-4 rounded-lg px-4 py-3 text-sm font-medium;
+    border-color: var(--color-status-ok);
+    background-color: var(--color-status-ok-dim);
+    color: var(--color-status-ok);
+  }
+  .banner-error {
+    @apply border-l-4 rounded-lg px-4 py-3 text-sm font-medium;
+    border-color: var(--color-status-error);
+    background-color: var(--color-status-error-dim);
+    color: var(--color-status-error);
+  }
+  .banner-warn {
+    @apply border-l-4 rounded-lg px-4 py-3 text-sm font-medium;
+    border-color: var(--color-status-warn);
+    background-color: var(--color-status-warn-dim);
+    color: var(--color-status-warn);
+  }
+}
+
+/* ── Custom Utility: Pulsing Status Dot ──────────────────── */
+@layer utilities {
+  .status-dot {
+    @apply inline-block w-2.5 h-2.5 rounded-full;
+  }
+  .status-dot-ok {
+    background-color: var(--color-status-ok);
+    animation: pulse-ok 2s ease-in-out infinite;
+  }
+  .status-dot-error {
+    background-color: var(--color-status-error);
+    animation: pulse-error 1s ease-in-out infinite;
+  }
+  .status-dot-loading {
+    background-color: var(--color-status-loading);
+    animation: pulse-loading 1.5s ease-in-out infinite;
+  }
+
+  .skeleton {
+    @apply rounded animate-pulse;
+    background-color: var(--color-dtwo-border);
+  }
+}
+
+/* ── Keyframe Animations ─────────────────────────────────── */
+@keyframes pulse-ok {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: 0.4; }
+}
+@keyframes pulse-error {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%       { opacity: 0.6; transform: scale(1.2); }
+}
+@keyframes pulse-loading {
+  0%, 100% { opacity: 0.4; }
+  50%       { opacity: 1; }
+}

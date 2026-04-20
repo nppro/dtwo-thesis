@@ -37,6 +37,11 @@ coverage.xml
 # Alembic compiled
 alembic/versions/*.pyc
 
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
 # IDE
 .DS_Store
 .vscode/
