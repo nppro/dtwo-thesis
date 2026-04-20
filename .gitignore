@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Environment — NEVER commit real credentials
+.env
+*.env
+!.env.example
+
+# Data files
+data/*.npy
+data/*.pkl
+data/*.csv
+data/*.npy
+
+# Docker
+volumes/
+
+# Logs
+*.log
+logs/
+!logs/.gitkeep
+
+# Test artifacts
+.pytest_cache/
+htmlcov/
+.coverage
+coverage.xml
+
+# Alembic compiled
+alembic/versions/*.pyc
+
+# IDE
+.DS_Store
+.vscode/
+.idea/
+*.swp
