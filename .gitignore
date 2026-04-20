@@ -1,55 +1,43 @@
 # Python
 __pycache__/
-*.py[cod]
+*.pyc
 *.pyo
 *.pyd
-*.egg
+.venv/
+venv/
 *.egg-info/
 dist/
 build/
-.eggs/
-*.whl
-.mypy_cache/
-.pytest_cache/
-.ruff_cache/
 
-# Virtual environments
-venv/
-.venv/
-env/
-.env/
-
-# Environment variables / secrets
+# Environment — NEVER commit real credentials
 .env
-.env.*
 *.env
-secrets.json
+!.env.example
 
-# SQLite / database files
-*.db
-*.sqlite
-*.sqlite3
+# Data files
+data/*.npy
+data/*.pkl
+data/*.csv
+data/*.npy
 
 # Docker
-.dockerignore
+volumes/
 
-# IDE / editor
+# Logs (keep directory, ignore log files)
+logs/*.log
+!logs/.gitkeep
+
+# Test artifacts
+.pytest_cache/
+htmlcov/
+.coverage
+coverage.xml
+
+# Alembic compiled
+alembic/versions/*.pyc
+
+# IDE
+.DS_Store
 .vscode/
 .idea/
 *.swp
-*.swo
-*~
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Logs & output artefacts
-*.log
-logs/
-
-# Jupyter
-.ipynb_checkpoints/
-
-# Distribution / packaging
-*.so
