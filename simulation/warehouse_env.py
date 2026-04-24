@@ -1,0 +1,246 @@
+"""
+DTWO SimPy Warehouse Simulation Environment
+=============================================
+Discrete-event simulation of the warehouse picking process.
+
+Key design decisions:
+- One SimPy Resource per AisleSegment (capacity=1 — narrow aisles)
+- Picker processes request the aisle resource before entering
+- If aisle is occupied: picker is blocked (was_blocked=True, waits)
+- Travel time = shortest-path distance (cm) / WALK_SPEED_CM_S
+- Pick time = BASE_PICK_TIME_S per item
+- All events recorded to PickEvent table in DB
+
+Simulation clock: seconds (matches timestamp_sim Float in CongestionLog)
+
+Usage:
+    metrics = run_wave_simulation(
+        wave_id=123,
+        simulation_run_id=1,
+        session=session,
+        G=warehouse_graph,
+        batches=fcfs_batches,
+        pick_location_map=...,
+        aisle_segment_map=...,
+        operator_id_map=...,
+    )
+"""
+from __future__ import annotations
+
+import logging
+import math
+from typing import TYPE_CHECKING
+
+import simpy
+
+from agents.batching import Batch
+from agents.routing import PickLocation, s_shape_route, DEPOT
+from simulation.warehouse_graph import travel_time_s, WALK_SPEED_CM_S
+
+if TYPE_CHECKING:
+    import networkx as nx
+    from sqlalchemy.orm import Session
+
+logger = logging.getLogger("dtwo.simulation.env")
+
+BASE_PICK_TIME_S = 6.0    # seconds per item pick action
+
+
+def run_wave_simulation(
+    wave_id: int,
+    simulation_run_id: int,
+    session: "Session",
+    G: "nx.Graph",
+    batches: list[Batch],
+    pick_location_map: dict[int, str],      # wa_id → original_location
+    aisle_segment_map: dict[str, int],      # aisle_label → aisle_segment_id
+    operator_id_map: dict[int, int],        # wa_id → operator_id
+) -> dict[str, float]:
+    """
+    Simulate one picking wave using SimPy.
+
+    Returns dict of computed metrics:
+        fulfillment_time_s     : total wave duration in seconds
+        total_travel_cm        : sum of all picker travel distances (cm)
+        total_blocks           : number of blocking events
+        congestion_index       : fraction of picker time blocked
+
+    All PickEvent rows are written to DB within this function.
+    CongestionLog rows are written at each aisle entry.
+    """
+    env = simpy.Environment()
+
+    # ── Build aisle resources ──────────────────────────────
+    # One Resource per aisle label (capacity=1 → narrow aisle)
+    aisle_resources: dict[str, simpy.Resource] = {}
+    for aisle_label in aisle_segment_map:
+        aisle_resources[aisle_label] = simpy.Resource(env, capacity=1)
+
+    # Collect results (appended by picker_process coroutines)
+    pick_events_to_insert: list[dict]      = []
+    congestion_logs_to_insert: list[dict]  = []
+    picker_finish_times: list[float]       = []
+
+    def picker_process(
+        batch: Batch,
+        batch_idx: int,
+        operator_id: int,
+    ):
+        """SimPy generator: one picker executing one batch tour."""
+        current_node = DEPOT
+
+        # Build PickLocation list for S-shape routing
+        pick_locs: list[PickLocation] = []
+        wa_details: dict[str, int] = {}   # original_location → wa_id
+
+        for wa_id in batch.wave_assignment_ids:
+            loc_code = pick_location_map.get(wa_id)
+            if loc_code is None or loc_code not in G.nodes:
+                continue
+            node_data = G.nodes[loc_code]
+            pick_locs.append(
+                PickLocation(
+                    original_location=loc_code,
+                    x_cm=node_data["x"],
+                    y_cm=node_data["y"],
+                )
+            )
+            wa_details[loc_code] = wa_id
+
+        route = s_shape_route(pick_locs)
+
+        for loc_code in route:
+            wa_id    = wa_details.get(loc_code)
+            if wa_id is None:
+                continue
+
+            aisle_label = loc_code.rsplit("-", 1)[0]
+            aisle_res   = aisle_resources.get(aisle_label)
+            seg_id      = aisle_segment_map.get(aisle_label)
+
+            # ── Travel to this pick location ─────────────────
+            travel_secs = travel_time_s(G, current_node, loc_code)
+
+            if travel_secs == float("inf"):
+                # Fallback: direct Euclidean estimate
+                src  = G.nodes.get(current_node, {})
+                dest = G.nodes.get(loc_code, {})
+                if src and dest:
+                    dist_cm = math.sqrt(
+                        (dest.get("x", 0) - src.get("x", 0)) ** 2
+                        + (dest.get("y", 0) - src.get("y", 0)) ** 2
+                    )
+                    travel_secs = dist_cm / WALK_SPEED_CM_S
+                else:
+                    travel_secs = 0.0
+
+            travel_cm = travel_secs * WALK_SPEED_CM_S
+            yield env.timeout(travel_secs)
+
+            # ── Enter aisle (blocking check) ──────────────────
+            was_blocked = False
+            block_start = env.now
+
+            if aisle_res is not None:
+                req    = aisle_res.request()
+                result = yield req | env.timeout(0)
+
+                if req not in result:
+                    # Aisle occupied — must wait for resource
+                    was_blocked = True
+                    yield req
+
+                blocked_duration = env.now - block_start
+
+                # Log congestion event
+                if seg_id is not None:
+                    congestion_logs_to_insert.append({
+                        "simulation_run_id":    simulation_run_id,
+                        "aisle_segment_id":     seg_id,
+                        "timestamp_sim":        float(env.now),
+                        "occupancy":            len(aisle_res.users),
+                        "blocking_probability": None,   # GBT output — added in S06
+                        "was_blocked":          was_blocked,
+                    })
+
+                # ── Perform pick ─────────────────────────────────
+                yield env.timeout(BASE_PICK_TIME_S)
+                aisle_res.release(req)
+            else:
+                # Aisle not in segment map (corridor or unmapped) — no blocking
+                yield env.timeout(BASE_PICK_TIME_S)
+
+            # Record PickEvent (no wall-clock timestamps in pure SimPy)
+            pick_events_to_insert.append({
+                "wave_assignment_id": wa_id,
+                "operator_id":        operator_id,
+                "travel_distance_cm": travel_cm,
+                "was_blocked":        was_blocked,
+            })
+
+            current_node = loc_code
+
+        # Travel back to depot after all picks in this tour
+        return_secs = travel_time_s(G, current_node, DEPOT)
+        if return_secs == float("inf"):
+            return_secs = 0.0
+        return_cm = return_secs * WALK_SPEED_CM_S
+
+        yield env.timeout(return_secs)
+        picker_finish_times.append(env.now)
+
+    # ── Launch one picker process per batch ───────────────────
+    for batch_idx, batch in enumerate(batches):
+        if not batch.wave_assignment_ids:
+            continue
+        wa_id_first = batch.wave_assignment_ids[0]
+        op_id       = operator_id_map.get(wa_id_first, 1)
+        env.process(picker_process(batch, batch_idx, op_id))
+
+    # Run until all picker processes complete
+    env.run()
+
+    # ── Bulk-write PickEvents ─────────────────────────────────
+    if pick_events_to_insert:
+        from db.models import PickEvent
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        stmt = pg_insert(PickEvent.__table__).values(pick_events_to_insert)
+        stmt = stmt.on_conflict_do_nothing()
+        session.execute(stmt)
+
+    # ── Bulk-write CongestionLogs ─────────────────────────────
+    if congestion_logs_to_insert:
+        from db.models import CongestionLog
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        stmt = pg_insert(CongestionLog.__table__).values(
+            congestion_logs_to_insert
+        )
+        session.execute(stmt)
+
+    session.flush()
+
+    # ── Compute metrics ───────────────────────────────────────
+    fulfillment_time_s = max(picker_finish_times) if picker_finish_times else 0.0
+
+    total_travel_cm = sum(
+        e.get("travel_distance_cm", 0.0) or 0.0
+        for e in pick_events_to_insert
+    )
+
+    total_blocks = sum(
+        1 for e in pick_events_to_insert if e.get("was_blocked", False)
+    )
+
+    total_pick_events = len(pick_events_to_insert)
+    congestion_index  = (
+        total_blocks / total_pick_events if total_pick_events > 0 else 0.0
+    )
+
+    return {
+        "fulfillment_time_s": fulfillment_time_s,
+        "total_travel_cm":    total_travel_cm,
+        "total_blocks":       total_blocks,
+        "congestion_index":   congestion_index,
+    }
