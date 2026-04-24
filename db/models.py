@@ -2,7 +2,7 @@
 DTWO ORM Models — 12-table PostgreSQL schema
 =============================================
 Storage_Location coordinates (x_cm, y_cm, z_cm) are in centimetres (cm).
-Observed range: x ∈ [0, 368] cm, y ∈ [0, 931] cm, z ∈ {1, 2} (shelf level).
+Observed range: x ∈ [0, 368] cm, y ∈ [0, 931] cm, z ∈ {1, 2, 3, 4} (shelf level).
 Warehouse: 17 parallel aisles, 3-corridor structure, 2,292 storage locations.
 Driver: psycopg 3.3.2 [binary] — connection string: postgresql+psycopg://...
         DO NOT use asyncpg dialect anywhere in this project.
@@ -84,7 +84,7 @@ class StorageLocation(Base):
     x_cm: Mapped[float] = mapped_column(Float, nullable=False)   # centimetres
     y_cm: Mapped[float] = mapped_column(Float, nullable=False)   # centimetres
     z_cm: Mapped[float] = mapped_column(Float, nullable=False)   # centimetres
-                                                                  # z ∈ {1.0, 2.0}
+                                                                  # z ∈ {1,2,3,4}
                                                                   # (shelf level only)
 
     # Relationships
