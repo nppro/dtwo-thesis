@@ -1,0 +1,358 @@
+"""
+DTWO Replication Runner
+========================
+Multi-replication experiment infrastructure for all RQ experiments (S11–S15).
+
+Provides:
+  ReplicationConfig  — dataclass specifying one experiment condition
+  run_replications() — runs N simulations, persists metrics, returns results
+  aggregate_metrics() — summarises replication results with 95% CI
+
+Design:
+  - Each replication seeds Python random and numpy independently
+  - Commits after each replication (no single large transaction)
+  - Logs progress per replication for monitoring long runs
+  - aggregate_metrics() uses scipy.stats.t.interval for 95% CI
+
+Usage:
+    config = ReplicationConfig(
+        rq_tag="RQ1",
+        condition_label="joint",
+        batching_algo="fcfs",
+        routing_algo="s_shape",
+        wave_release_strategy="fixed_10min",
+        congestion_penalty_weight=0.0,
+        dataset="footwear",
+        n_replications=50,
+        random_seed_base=1000,
+    )
+    results = run_replications(
+        config, wave_ids, session, G,
+        aisle_segment_map, pick_location_map, operator_id_map, nav_csv_path,
+    )
+    summary = aggregate_metrics(results)
+"""
+from __future__ import annotations
+
+import logging
+import random
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+if TYPE_CHECKING:
+    import networkx as nx
+    from sqlalchemy.orm import Session
+
+logger = logging.getLogger("dtwo.simulation.replication_runner")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ReplicationConfig — one experiment condition
+# ──────────────────────────────────────────────────────────────────────────────
+
+@dataclass
+class ReplicationConfig:
+    """
+    Configuration for one experiment condition.
+
+    Fields
+    ------
+    rq_tag : str
+        Research question tag, e.g. "RQ1", "RQ2a", "RQ2b".
+    condition_label : str
+        Human-readable condition name: "joint", "sequential", "ml-predictive",
+        "no-awareness", "static-penalty", "post-hoc", etc.
+    batching_algo : str
+        Batching algorithm identifier: "fcfs" | "seed".
+    routing_algo : str
+        Routing algorithm identifier: "s_shape" | "largest_gap".
+    wave_release_strategy : str
+        Wave release strategy: "fixed_10min" | "fixed_20min" | "adaptive".
+    congestion_penalty_weight : float
+        Congestion penalty weight in batching objective.
+        0.0 = no congestion awareness; 1.0 = full penalty weight.
+    dataset : str
+        Dataset identifier: "footwear" | "mixed_pallet_boxes".
+    n_replications : int
+        Number of simulation replications (default: 50).
+    random_seed_base : int
+        Base seed; replication i uses seed = random_seed_base + i.
+    """
+    rq_tag:                   str
+    condition_label:           str
+    batching_algo:             str
+    routing_algo:              str
+    wave_release_strategy:     str
+    congestion_penalty_weight: float
+    dataset:                   str
+    n_replications:            int   = 50
+    random_seed_base:          int   = 1000
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# run_replications
+# ──────────────────────────────────────────────────────────────────────────────
+
+def run_replications(
+    config: ReplicationConfig,
+    wave_ids: list[int],
+    session: "Session",
+    G: "nx.Graph",
+    aisle_segment_map: dict[str, int],
+    pick_location_map: dict[int, dict[int, str]],
+    operator_id_map: dict[int, dict[int, int]],
+    nav_csv_path: Path,
+) -> list[dict]:
+    """
+    Run n_replications simulations of the given condition.
+
+    Parameters
+    ----------
+    config : ReplicationConfig
+        Experiment condition specification.
+    wave_ids : list[int]
+        Wave IDs to sample from (cycling: rep i uses wave_ids[i % len(wave_ids)]).
+    session : Session
+        SQLAlchemy sync session (committed after each replication).
+    G : nx.Graph
+        Pre-built warehouse layout graph.
+    aisle_segment_map : dict[str, int]
+        Maps aisle_label → aisle_segment_id (from aisle_segments table).
+    pick_location_map : dict[int, dict[int, str]]
+        Maps wave_id → {wa_id: original_location}.
+    operator_id_map : dict[int, dict[int, int]]
+        Maps wave_id → {wa_id: operator_id}.
+    nav_csv_path : Path
+        Path to Support_Points_Navigation.csv (used for logging only;
+        graph already built by caller).
+
+    Returns
+    -------
+    list[dict]
+        One metric dict per replication (7 primary metrics + replication metadata).
+        Each dict has keys:
+          replication_index, wave_id, random_seed,
+          fulfillment_time_s, total_travel_cm, total_blocks,
+          congestion_index, labor_utilization,
+          throughput_lines_per_min, wave_balance_score.
+    """
+    from db.models import SimulationRun, SimulationMetric
+    from agents.batching import form_fcfs_batches
+    from simulation.warehouse_env import run_wave_simulation
+
+    if not wave_ids:
+        raise ValueError("wave_ids must not be empty")
+
+    all_results: list[dict] = []
+
+    for i in range(config.n_replications):
+        seed      = config.random_seed_base + i
+        wave_id   = wave_ids[i % len(wave_ids)]
+        wave_pick_map = pick_location_map.get(wave_id, {})
+        wave_op_map   = operator_id_map.get(wave_id, {})
+
+        # Seed Python random and numpy for reproducibility
+        random.seed(seed)
+        np.random.seed(seed)
+
+        # ── Create SimulationRun record ──────────────────────
+        sim_run = SimulationRun(
+            run_uuid=str(uuid.uuid4()),
+            rq_tag=config.rq_tag,
+            condition_label=config.condition_label,
+            batching_algo=config.batching_algo,
+            routing_algo=config.routing_algo,
+            wave_release_strategy=config.wave_release_strategy,
+            congestion_penalty_weight=config.congestion_penalty_weight,
+            dataset=config.dataset,
+            replication_index=i + 1,
+            random_seed=seed,
+            status="running",
+        )
+        session.add(sim_run)
+        session.flush()  # get sim_run.id
+
+        # ── Build mock WaveAssignment objects from maps ──────
+        # The caller provides wa_id-keyed maps; we need a list
+        # of objects with .id and .quantity_to_pick for batching.
+        # Using a lightweight proxy to avoid DB re-query.
+        wa_ids = list(wave_pick_map.keys())
+
+        class _WA:
+            """Minimal WaveAssignment proxy for FCFS batching."""
+            def __init__(self, wa_id: int) -> None:
+                self.id = wa_id
+                self.quantity_to_pick = 1  # default; real qty from DB if needed
+
+        proxy_was = [_WA(wa_id) for wa_id in wa_ids]
+
+        # ── Form batches ─────────────────────────────────────
+        if config.batching_algo == "fcfs":
+            batches = form_fcfs_batches(proxy_was)
+        else:
+            # Placeholder: fallback to FCFS for unimplemented algos (S08+)
+            logger.warning(
+                f"batching_algo='{config.batching_algo}' not yet implemented; "
+                "falling back to fcfs"
+            )
+            batches = form_fcfs_batches(proxy_was)
+
+        # ── Run simulation ────────────────────────────────────
+        metrics = run_wave_simulation(
+            wave_id=wave_id,
+            simulation_run_id=sim_run.id,
+            session=session,
+            G=G,
+            batches=batches,
+            pick_location_map=wave_pick_map,
+            aisle_segment_map=aisle_segment_map,
+            operator_id_map=wave_op_map,
+        )
+
+        # ── Persist SimulationMetric rows (6 primary metrics) ─
+        metric_rows = [
+            SimulationMetric(
+                run_id=sim_run.id,
+                metric_name="fulfillment_time",
+                value=metrics["fulfillment_time_s"],
+                unit="seconds",
+            ),
+            SimulationMetric(
+                run_id=sim_run.id,
+                metric_name="travel_distance",
+                value=metrics["total_travel_cm"],
+                unit="cm",
+            ),
+            SimulationMetric(
+                run_id=sim_run.id,
+                metric_name="congestion_index",
+                value=metrics["congestion_index"],
+                unit="fraction",
+            ),
+            SimulationMetric(
+                run_id=sim_run.id,
+                metric_name="labor_utilization",
+                value=metrics["labor_utilization"],
+                unit="fraction",
+            ),
+            SimulationMetric(
+                run_id=sim_run.id,
+                metric_name="throughput",
+                value=metrics["throughput_lines_per_min"],
+                unit="lines_per_min",
+            ),
+            SimulationMetric(
+                run_id=sim_run.id,
+                metric_name="wave_balance_score",
+                value=metrics["wave_balance_score"],
+                unit="fraction",
+            ),
+        ]
+        session.add_all(metric_rows)
+
+        # ── Mark run complete and commit ──────────────────────
+        sim_run.status = "completed"
+        session.commit()
+
+        # Build result record
+        result = {
+            "replication_index":        i + 1,
+            "wave_id":                  wave_id,
+            "random_seed":              seed,
+            **metrics,
+        }
+        all_results.append(result)
+
+        logger.info(
+            f"Replication {i + 1}/{config.n_replications} complete — "
+            f"metrics: fulfillment={metrics['fulfillment_time_s']:.1f}s "
+            f"congestion={metrics['congestion_index']:.3f} "
+            f"labor={metrics['labor_utilization']:.3f} "
+            f"balance={metrics['wave_balance_score']:.3f}"
+        )
+
+    logger.info(
+        f"{config.n_replications} replications complete for "
+        f"{config.rq_tag}/{config.condition_label}"
+    )
+    return all_results
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# aggregate_metrics
+# ──────────────────────────────────────────────────────────────────────────────
+
+def aggregate_metrics(
+    results: list[dict],
+) -> dict[str, dict[str, float]]:
+    """
+    Aggregate replication results into summary statistics.
+
+    For each numeric metric key found across all result dicts, computes:
+        mean, std, median, ci95_low, ci95_high
+
+    95% CI uses scipy.stats.t.interval (Student-t, df = n-1).
+    Non-numeric and metadata keys (replication_index, wave_id, random_seed)
+    are excluded from aggregation.
+
+    Parameters
+    ----------
+    results : list[dict]
+        Output of run_replications() — one dict per replication.
+
+    Returns
+    -------
+    dict[str, dict[str, float]]
+        Keyed by metric name → {mean, std, median, ci95_low, ci95_high}.
+    """
+    from scipy.stats import t as t_dist
+
+    if not results:
+        return {}
+
+    # Identify numeric metric keys (exclude metadata)
+    _exclude = {"replication_index", "wave_id", "random_seed"}
+    metric_keys = [
+        k for k in results[0].keys()
+        if k not in _exclude and isinstance(results[0][k], (int, float))
+    ]
+
+    summary: dict[str, dict[str, float]] = {}
+
+    for key in metric_keys:
+        values = [r[key] for r in results if key in r]
+        n      = len(values)
+
+        if n == 0:
+            continue
+
+        arr    = np.array(values, dtype=float)
+        mean_v = float(np.mean(arr))
+        std_v  = float(np.std(arr, ddof=1)) if n > 1 else 0.0
+        med_v  = float(np.median(arr))
+
+        if n > 1:
+            # 95% CI via Student-t distribution (two-sided, alpha=0.05)
+            ci_low, ci_high = t_dist.interval(
+                confidence=0.95,
+                df=n - 1,
+                loc=mean_v,
+                scale=std_v / np.sqrt(n),
+            )
+        else:
+            ci_low = ci_high = mean_v
+
+        summary[key] = {
+            "mean":     mean_v,
+            "std":      std_v,
+            "median":   med_v,
+            "ci95_low": float(ci_low),
+            "ci95_high":float(ci_high),
+            "n":        float(n),
+        }
+
+    return summary

@@ -150,7 +150,7 @@ def main() -> None:
         )
         logger.info(f"  Simulation metrics: {metrics}")
 
-        # ── Persist SimulationMetric rows ─────────────────────
+        # ── Persist SimulationMetric rows (all 6 primary metrics) ─
         metric_rows = [
             SimulationMetric(
                 run_id=sim_run.id,
@@ -168,6 +168,24 @@ def main() -> None:
                 run_id=sim_run.id,
                 metric_name="congestion_index",
                 value=metrics["congestion_index"],
+                unit="fraction",
+            ),
+            SimulationMetric(
+                run_id=sim_run.id,
+                metric_name="labor_utilization",
+                value=metrics["labor_utilization"],
+                unit="fraction",
+            ),
+            SimulationMetric(
+                run_id=sim_run.id,
+                metric_name="throughput",
+                value=metrics["throughput_lines_per_min"],
+                unit="lines_per_min",
+            ),
+            SimulationMetric(
+                run_id=sim_run.id,
+                metric_name="wave_balance_score",
+                value=metrics["wave_balance_score"],
                 unit="fraction",
             ),
         ]
@@ -195,7 +213,48 @@ def main() -> None:
         logger.info(f"  SimulationMetrics in DB: {n_metrics}")
 
         assert n_picks > 0,    "FAIL: no PickEvents written"
-        assert n_metrics >= 3, "FAIL: expected ≥3 SimulationMetrics"
+        assert n_metrics >= 6, "FAIL: expected ≥6 SimulationMetrics"
+
+        # Assert all 6 metric keys are present in the returned dict
+        for required_key in (
+            "fulfillment_time_s",
+            "total_travel_cm",
+            "total_blocks",
+            "congestion_index",
+            "labor_utilization",
+            "throughput_lines_per_min",
+            "wave_balance_score",
+        ):
+            assert required_key in metrics, (
+                f"FAIL: metric key '{required_key}' missing from simulation result"
+            )
+
+        # ── Print summary table ───────────────────────────────
+        n_congestion_logs = (
+            session.query(__import__("db.models", fromlist=["CongestionLog"]).CongestionLog)
+            .filter_by(simulation_run_id=sim_run.id)
+            .count()
+        )
+
+        sep    = "─" * 58
+        sep_hd = "─" * 30 + "┬" + "─" * 26
+        sep_row= "─" * 30 + "┼" + "─" * 26
+
+        print(f"\n┌{sep}┐")
+        print(f"│  SMOKE TEST RESULTS — Wave #{wave.wave_number:<28}│")
+        print(f"├{sep_hd}┤")
+        print(f"│  {'Metric':<28}│  {'Value':<24}│")
+        print(f"├{sep_row}┤")
+        print(f"│  {'Fulfillment time':<28}│  {metrics['fulfillment_time_s']:<21.1f} s │")
+        print(f"│  {'Total travel distance':<28}│  {metrics['total_travel_cm']:<21.0f} cm│")
+        print(f"│  {'Congestion index':<28}│  {metrics['congestion_index']:<24.3f}│")
+        print(f"│  {'Labor utilization':<28}│  {metrics['labor_utilization']:<24.3f}│")
+        print(f"│  {'Throughput':<28}│  {metrics['throughput_lines_per_min']:<17.2f} lines/min│")
+        print(f"│  {'Wave balance score':<28}│  {metrics['wave_balance_score']:<24.3f}│")
+        print(f"│  {'Batches formed':<28}│  {len(batches):<24}│")
+        print(f"│  {'PickEvents written':<28}│  {n_picks:<24}│")
+        print(f"│  {'CongestionLogs written':<28}│  {n_congestion_logs:<24}│")
+        print(f"└{'─' * 30}┴{'─' * 26}┘")
 
         logger.info("SMOKE TEST PASSED ✅")
 
