@@ -13,6 +13,17 @@ Key design decisions:
 
 Simulation clock: seconds (matches timestamp_sim Float in CongestionLog)
 
+6 primary metrics returned by run_wave_simulation():
+  1. fulfillment_time_s       — max(picker_finish_times)
+  2. total_travel_cm          — sum of all travel_distance_cm
+  3. total_blocks             — count of was_blocked=True events
+  4. congestion_index         — total_blocks / total_picks
+  5. labor_utilization        — (total_picks × BASE_PICK_TIME_S)
+                                / sum(picker_finish_times)   ∈ [0, 1]
+  6. throughput_lines_per_min — total_picks / (fulfillment_time_s / 60)
+  7. wave_balance_score       — 1 − std(finish_times) / mean(finish_times)
+                                ∈ [0, 1]; edge case: 1.0 for ≤1 picker
+
 Usage:
     metrics = run_wave_simulation(
         wave_id=123,
@@ -29,6 +40,7 @@ from __future__ import annotations
 
 import logging
 import math
+import statistics
 from typing import TYPE_CHECKING
 
 import simpy
@@ -46,6 +58,22 @@ logger = logging.getLogger("dtwo.simulation.env")
 BASE_PICK_TIME_S = 6.0    # seconds per item pick action
 
 
+def compute_wave_balance_score(finish_times: list[float]) -> float:
+    """
+    Compute wave balance score: 1 − (std / mean) of picker finish times.
+
+    Range: [0, 1] — 1.0 means perfect balance (all pickers finish at once).
+    Edge case: returns 1.0 if len(finish_times) <= 1 (no variance possible).
+    """
+    if len(finish_times) <= 1:
+        return 1.0
+    mean_t = statistics.mean(finish_times)
+    if mean_t == 0.0:
+        return 1.0
+    std_t = statistics.stdev(finish_times)   # sample std (n-1 denominator)
+    return max(0.0, 1.0 - (std_t / mean_t))
+
+
 def run_wave_simulation(
     wave_id: int,
     simulation_run_id: int,
@@ -59,11 +87,15 @@ def run_wave_simulation(
     """
     Simulate one picking wave using SimPy.
 
-    Returns dict of computed metrics:
-        fulfillment_time_s     : total wave duration in seconds
-        total_travel_cm        : sum of all picker travel distances (cm)
-        total_blocks           : number of blocking events
-        congestion_index       : fraction of picker time blocked
+    Returns dict of computed metrics (7 keys):
+        fulfillment_time_s       : total wave duration in seconds
+        total_travel_cm          : sum of all picker travel distances (cm)
+        total_blocks             : number of blocking events
+        congestion_index         : total_blocks / total_picks
+        labor_utilization        : (total_picks × BASE_PICK_TIME_S)
+                                   / sum(picker_finish_times)  ∈ [0, 1]
+        throughput_lines_per_min : total_picks / (fulfillment_time_s / 60)
+        wave_balance_score       : 1 − std(finish_times)/mean(finish_times)
 
     All PickEvent rows are written to DB within this function.
     CongestionLog rows are written at each aisle entry.
@@ -80,6 +112,7 @@ def run_wave_simulation(
     pick_events_to_insert: list[dict]      = []
     congestion_logs_to_insert: list[dict]  = []
     picker_finish_times: list[float]       = []
+    picker_stats: list[dict]               = []  # {finish_time, n_picks, pick_time_s}
 
     def picker_process(
         batch: Batch,
@@ -88,6 +121,7 @@ def run_wave_simulation(
     ):
         """SimPy generator: one picker executing one batch tour."""
         current_node = DEPOT
+        picker_n_picks: int = 0   # count of picks completed by this picker
 
         # Build PickLocation list for S-shape routing
         pick_locs: list[PickLocation] = []
@@ -177,6 +211,7 @@ def run_wave_simulation(
                 "travel_distance_cm": travel_cm,
                 "was_blocked":        was_blocked,
             })
+            picker_n_picks += 1
 
             current_node = loc_code
 
@@ -187,7 +222,13 @@ def run_wave_simulation(
         return_cm = return_secs * WALK_SPEED_CM_S
 
         yield env.timeout(return_secs)
-        picker_finish_times.append(env.now)
+        finish_time = env.now
+        picker_finish_times.append(finish_time)
+        picker_stats.append({
+            "finish_time":  finish_time,
+            "n_picks":      picker_n_picks,
+            "pick_time_s":  picker_n_picks * BASE_PICK_TIME_S,
+        })
 
     # ── Launch one picker process per batch ───────────────────
     for batch_idx, batch in enumerate(batches):
@@ -238,9 +279,47 @@ def run_wave_simulation(
         total_blocks / total_pick_events if total_pick_events > 0 else 0.0
     )
 
+    # ── Metric 5: labor_utilization ───────────────────────────
+    # = (total_picks × BASE_PICK_TIME_S) / sum(picker_finish_times)
+    # Fraction of picker time spent on productive picking [0, 1]
+    total_productive_s = total_pick_events * BASE_PICK_TIME_S
+    sum_finish_times   = sum(picker_finish_times)
+    labor_utilization  = (
+        total_productive_s / sum_finish_times
+        if sum_finish_times > 0.0
+        else 0.0
+    )
+    # Clamp to [0, 1] (should be within range but guard against float edge cases)
+    labor_utilization = min(1.0, max(0.0, labor_utilization))
+
+    # ── Metric 6: throughput_lines_per_min ───────────────────
+    # = total_picks / (fulfillment_time_s / 60)   [lines / minute]
+    throughput_lines_per_min = (
+        total_pick_events / (fulfillment_time_s / 60.0)
+        if fulfillment_time_s > 0.0
+        else 0.0
+    )
+
+    # ── Metric 7: wave_balance_score ─────────────────────────
+    # = 1 − std(picker_finish_times) / mean(picker_finish_times)  ∈ [0, 1]
+    wave_balance_score = compute_wave_balance_score(picker_finish_times)
+
+    logger.info(
+        f"Wave simulation complete: "
+        f"fulfillment={fulfillment_time_s:.1f}s "
+        f"travel={total_travel_cm:.0f}cm "
+        f"blocks={total_blocks}/{total_pick_events} "
+        f"labor={labor_utilization:.3f} "
+        f"throughput={throughput_lines_per_min:.2f}lpm "
+        f"balance={wave_balance_score:.3f}"
+    )
+
     return {
-        "fulfillment_time_s": fulfillment_time_s,
-        "total_travel_cm":    total_travel_cm,
-        "total_blocks":       total_blocks,
-        "congestion_index":   congestion_index,
+        "fulfillment_time_s":       fulfillment_time_s,
+        "total_travel_cm":          total_travel_cm,
+        "total_blocks":             total_blocks,
+        "congestion_index":         congestion_index,
+        "labor_utilization":        labor_utilization,
+        "throughput_lines_per_min": throughput_lines_per_min,
+        "wave_balance_score":       wave_balance_score,
     }
