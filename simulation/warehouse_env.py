@@ -169,6 +169,19 @@ def run_wave_simulation(
                     travel_secs = 0.0
 
             travel_cm = travel_secs * WALK_SPEED_CM_S
+
+            # ── Snapshot aisle occupancy before travel begins ────
+            # Captured at the moment the picker departs for this location —
+            # NOT at arrival.  This mirrors the production/demo use case where
+            # the GBT predictor receives sensor readings at batching/dispatch
+            # time (30–120 s before the picker reaches the aisle), breaking
+            # the capacity=1 tautology (occupancy_at_arrival = int(was_blocked)).
+            # users + queue = total pickers in or waiting for this aisle right now.
+            pre_travel_occupancy: int = (
+                len(aisle_res.users) + len(aisle_res.queue)
+                if aisle_res is not None else 0
+            )
+
             yield env.timeout(travel_secs)
 
             # ── Enter aisle (blocking check) ──────────────────
@@ -188,11 +201,16 @@ def run_wave_simulation(
 
                 # Log congestion event
                 if seg_id is not None:
+                    # occupancy = pre-travel snapshot (users + queue at dispatch time).
+                    # Recorded BEFORE travel so it is not tautological with was_blocked:
+                    # the aisle state can change during the picker's transit (30–120 s).
+                    # This matches production where the GBT reads from RFID/dashboard
+                    # at wave-release time, not at the exact moment of aisle entry.
                     congestion_logs_to_insert.append({
                         "simulation_run_id":    simulation_run_id,
                         "aisle_segment_id":     seg_id,
                         "timestamp_sim":        float(env.now),
-                        "occupancy":            len(aisle_res.users),
+                        "occupancy":            pre_travel_occupancy,
                         "blocking_probability": None,   # GBT output — added in S06
                         "was_blocked":          was_blocked,
                     })
