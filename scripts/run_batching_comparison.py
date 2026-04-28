@@ -61,12 +61,14 @@ from db.models import (
     StorageLocation,
     WaveAssignment,
 )
-from simulation.warehouse_graph import build_warehouse_graph   # type: ignore
+from simulation.warehouse_graph import build_graph   # S09: was build_warehouse_graph (did not exist)
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 # DATABASE_URL is read from the environment (or .env) by db/session.py.
 # No credentials are hardcoded here.
-MODEL_PATH     = Path("data/models/gbt_predictor.pkl")
+NAV_CSV    = Path(__file__).resolve().parents[2] / \
+             "datasets/footwear_warehouse/Support_Points_Navigation.csv"
+MODEL_PATH = Path("data/models/gbt_predictor.pkl")
 PENALTY_WEIGHT = 0.5   # λ for conditions (b) and (d)
 
 _SEPARATOR_WIDTH = 69
@@ -282,7 +284,10 @@ def main() -> None:
         # ── Load warehouse graph ──────────────────────────────────────────────
         print("  Building warehouse graph …")
         try:
-            G = build_warehouse_graph(session)
+            if NAV_CSV.exists():
+                G = build_graph(session, NAV_CSV)
+            else:
+                raise FileNotFoundError(f"Navigation CSV not found: {NAV_CSV}")
         except Exception as exc:
             print(f"  WARNING: Could not build warehouse graph ({exc}).")
             print("  Condition (d) will fall back to FCFS.")
