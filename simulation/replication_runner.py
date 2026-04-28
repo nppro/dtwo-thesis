@@ -1,12 +1,21 @@
 """
-DTWO Replication Runner
-========================
-Multi-replication experiment infrastructure for all RQ experiments (S11–S15).
+DTWO Replication Runner — S09 Update
+======================================
+Multi-replication experiment infrastructure for all RQ experiments.
 
 Provides:
   ReplicationConfig  — dataclass specifying one experiment condition
   run_replications() — runs N simulations, persists metrics, returns results
   aggregate_metrics() — summarises replication results with 95% CI
+
+S09 changes:
+  - Bug 1 fixed: _WA proxy now uses real quantity_to_pick from quantity_map
+  - Bug 2 fixed: all 4 batching conditions properly dispatched
+  - ReplicationConfig gains edge_inflation_factor field (default 3.0)
+  - run_replications() gains: quantity_map, predictor_path,
+    aisle_features_map, location_aisle_map parameters
+  - Predictor loaded once per run_replications() call (not per replication)
+  - aisle_block_probs derived per wave from predictor + aisle_features_map
 
 Design:
   - Each replication seeds Python random and numpy independently
@@ -14,21 +23,32 @@ Design:
   - Logs progress per replication for monitoring long runs
   - aggregate_metrics() uses scipy.stats.t.interval for 95% CI
 
-Usage:
+Usage (S09 / S10 interface):
     config = ReplicationConfig(
-        rq_tag="RQ1",
-        condition_label="joint",
-        batching_algo="fcfs",
-        routing_algo="s_shape",
+        rq_tag="RQ2",
+        condition_label="ml_predictive",
+        batching_algo="ml_predictive",
+        routing_algo="congestion_aware",
         wave_release_strategy="fixed_10min",
-        congestion_penalty_weight=0.0,
+        congestion_penalty_weight=0.5,
+        edge_inflation_factor=3.0,
         dataset="footwear",
         n_replications=50,
         random_seed_base=1000,
     )
     results = run_replications(
-        config, wave_ids, session, G,
-        aisle_segment_map, pick_location_map, operator_id_map, nav_csv_path,
+        config=config,
+        wave_ids=wave_ids,
+        session=session,
+        G=G,
+        aisle_segment_map=aisle_segment_map,
+        pick_location_map=pick_location_map,
+        operator_id_map=operator_id_map,
+        quantity_map=quantity_map,
+        nav_csv_path=NAV_CSV,
+        predictor_path=Path("data/models/gbt_predictor.pkl"),
+        aisle_features_map=aisle_features_map,
+        location_aisle_map=location_aisle_map,
     )
     summary = aggregate_metrics(results)
 """
@@ -84,11 +104,12 @@ class ReplicationConfig:
     """
     rq_tag:                   str
     condition_label:           str
-    batching_algo:             str
-    routing_algo:              str
+    batching_algo:             str       # "fcfs" | "static_penalty" | "posthoc_penalty" | "ml_predictive"
+    routing_algo:              str       # "s_shape" | "largest_gap" | "congestion_aware"
     wave_release_strategy:     str
     congestion_penalty_weight: float
     dataset:                   str
+    edge_inflation_factor:     float = 3.0   # S09: inflation factor for congestion_aware routing ∈ [1.0, 5.0]
     n_replications:            int   = 50
     random_seed_base:          int   = 1000
 
@@ -105,7 +126,11 @@ def run_replications(
     aisle_segment_map: dict[str, int],
     pick_location_map: dict[int, dict[int, str]],
     operator_id_map: dict[int, dict[int, int]],
+    quantity_map: dict[int, dict[int, int]],                           # S09 NEW: wave_id → {wa_id: quantity_to_pick}
     nav_csv_path: Path,
+    predictor_path: "Path | None" = None,                              # S09 NEW: path to gbt_predictor.pkl
+    aisle_features_map: "dict[int, dict[str, object]] | None" = None, # S09 NEW: wave_id → aisle_label → AisleFeatures
+    location_aisle_map: "dict[str, str] | None" = None,               # S09 NEW: original_location → aisle_label
 ) -> list[dict]:
     """
     Run n_replications simulations of the given condition.
@@ -126,9 +151,22 @@ def run_replications(
         Maps wave_id → {wa_id: original_location}.
     operator_id_map : dict[int, dict[int, int]]
         Maps wave_id → {wa_id: operator_id}.
+    quantity_map : dict[int, dict[int, int]]   [S09]
+        Maps wave_id → {wa_id: quantity_to_pick}.  Used to build accurate
+        _WA proxy objects so batching conditions (b)–(d) see real quantities.
     nav_csv_path : Path
         Path to Support_Points_Navigation.csv (used for logging only;
         graph already built by caller).
+    predictor_path : Path | None   [S09]
+        Path to gbt_predictor.pkl.  Loaded once per call (not per replication).
+        Required for batching_algo in {"posthoc_penalty", "ml_predictive"}.
+        Ignored for "fcfs" and "static_penalty".
+    aisle_features_map : dict[int, dict[str, AisleFeatures]] | None   [S09]
+        Maps wave_id → aisle_label → AisleFeatures snapshot.
+        Required for all congestion-aware batching conditions.
+    location_aisle_map : dict[str, str] | None   [S09]
+        Maps original_location → aisle_label.
+        Passed through to all batching functions that accept it.
 
     Returns
     -------
@@ -141,11 +179,25 @@ def run_replications(
           throughput_lines_per_min, wave_balance_score.
     """
     from db.models import SimulationRun, SimulationMetric
-    from agents.batching import form_fcfs_batches
+    from agents.batching import (
+        form_fcfs_batches,
+        form_static_penalty_batches,
+        form_posthoc_penalty_batches,
+        form_congestion_aware_batches,
+    )
     from simulation.warehouse_env import run_wave_simulation
 
     if not wave_ids:
         raise ValueError("wave_ids must not be empty")
+
+    # ── S09: Load predictor once per run_replications() call ─────────────────
+    # Loading gbt_predictor.pkl via joblib takes ~20–50 ms.
+    # Loading 50× per experiment is wasteful — cache it here in function scope.
+    predictor = None
+    if predictor_path is not None and Path(predictor_path).exists():
+        from agents.congestion_predictor import CongestionPredictor
+        predictor = CongestionPredictor(model_path=Path(predictor_path))
+        logger.info(f"GBT predictor loaded from {predictor_path}")
 
     all_results: list[dict] = []
 
@@ -176,30 +228,99 @@ def run_replications(
         session.add(sim_run)
         session.flush()  # get sim_run.id
 
-        # ── Build mock WaveAssignment objects from maps ──────
-        # The caller provides wa_id-keyed maps; we need a list
-        # of objects with .id and .quantity_to_pick for batching.
+        # ── S09 Bug 1 fix: Build _WA proxies with real quantity_to_pick ──────
+        # quantity_map[wave_id] → {wa_id: quantity_to_pick}
         # Using a lightweight proxy to avoid DB re-query.
-        wa_ids = list(wave_pick_map.keys())
+        wave_qty_map = quantity_map.get(wave_id, {})
+        wa_ids       = list(wave_pick_map.keys())
 
         class _WA:
-            """Minimal WaveAssignment proxy for FCFS batching."""
-            def __init__(self, wa_id: int) -> None:
+            """
+            Minimal WaveAssignment proxy for batching functions.
+            S09 fix: quantity_to_pick loaded from quantity_map (real values),
+            not hardcoded to 1.  original_location needed for aisle derivation
+            in congestion-aware batching conditions (b)–(d).
+            """
+            def __init__(self, wa_id: int, qty: int, original_location: str) -> None:
                 self.id = wa_id
-                self.quantity_to_pick = 1  # default; real qty from DB if needed
+                self.quantity_to_pick = qty
+                self.original_location = original_location   # for aisle derivation
 
-        proxy_was = [_WA(wa_id) for wa_id in wa_ids]
+        proxy_was = [
+            _WA(
+                wa_id=wa_id,
+                qty=wave_qty_map.get(wa_id, 1),              # real qty; fallback=1
+                original_location=wave_pick_map.get(wa_id, ""),
+            )
+            for wa_id in wa_ids
+        ]
 
-        # ── Form batches ─────────────────────────────────────
+        # ── S09 Bug 2 fix: Wire all 4 batching conditions ────────────────────
+        # Get per-wave aisle features snapshot (needed for conditions b–d)
+        wave_aisle_features = (
+            aisle_features_map.get(wave_id, {}) if aisle_features_map else {}
+        )
+
         if config.batching_algo == "fcfs":
             batches = form_fcfs_batches(proxy_was)
+
+        elif config.batching_algo == "static_penalty":
+            batches = form_static_penalty_batches(
+                wave_assignments=proxy_was,
+                aisle_features=wave_aisle_features,
+                penalty_weight=config.congestion_penalty_weight,
+                location_aisle_map=location_aisle_map,
+            )
+
+        elif config.batching_algo == "posthoc_penalty":
+            if predictor is None:
+                logger.warning(
+                    "posthoc_penalty requires a predictor; predictor_path not "
+                    "provided or file not found — falling back to FCFS"
+                )
+                batches = form_fcfs_batches(proxy_was)
+            else:
+                batches = form_posthoc_penalty_batches(
+                    wave_assignments=proxy_was,
+                    predictor=predictor,
+                    aisle_features=wave_aisle_features,
+                    location_aisle_map=location_aisle_map,
+                )
+
+        elif config.batching_algo == "ml_predictive":
+            if predictor is None:
+                logger.warning(
+                    "ml_predictive requires a predictor; predictor_path not "
+                    "provided or file not found — falling back to FCFS"
+                )
+                batches = form_fcfs_batches(proxy_was)
+            else:
+                batches = form_congestion_aware_batches(
+                    wave_assignments=proxy_was,
+                    predictor=predictor,
+                    aisle_features=wave_aisle_features,
+                    G=G,
+                    penalty_weight=config.congestion_penalty_weight,
+                    location_aisle_map=location_aisle_map,
+                )
+
         else:
-            # Placeholder: fallback to FCFS for unimplemented algos (S08+)
             logger.warning(
-                f"batching_algo='{config.batching_algo}' not yet implemented; "
+                f"Unknown batching_algo='{config.batching_algo}'; "
                 "falling back to fcfs"
             )
             batches = form_fcfs_batches(proxy_was)
+
+        # ── S09: Compute aisle_block_probs for congestion_aware routing ───────
+        # Derived from predictor.predict_proba(af.to_dict()) for each aisle.
+        # Uses the same wave-level AisleFeatures snapshot as batching, but
+        # passed separately as dict[str, float] to run_wave_simulation().
+        aisle_block_probs: "dict[str, float] | None" = None
+        if config.routing_algo == "congestion_aware" and predictor is not None:
+            aisle_block_probs = {
+                aisle: predictor.predict_proba(af.to_dict())
+                for aisle, af in wave_aisle_features.items()
+            }
 
         # ── Run simulation ────────────────────────────────────
         metrics = run_wave_simulation(
@@ -211,6 +332,9 @@ def run_replications(
             pick_location_map=wave_pick_map,
             aisle_segment_map=aisle_segment_map,
             operator_id_map=wave_op_map,
+            routing_strategy=config.routing_algo,
+            aisle_block_probs=aisle_block_probs,
+            edge_inflation_factor=config.edge_inflation_factor,
         )
 
         # ── Persist SimulationMetric rows (6 primary metrics) ─

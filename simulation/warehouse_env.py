@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING
 import simpy
 
 from agents.batching import Batch
-from agents.routing import PickLocation, s_shape_route, DEPOT
+from agents.routing import PickLocation, s_shape_route, largest_gap_route, inflate_graph_weights, DEPOT
 from simulation.warehouse_graph import travel_time_s, WALK_SPEED_CM_S
 
 if TYPE_CHECKING:
@@ -83,9 +83,27 @@ def run_wave_simulation(
     pick_location_map: dict[int, str],      # wa_id → original_location
     aisle_segment_map: dict[str, int],      # aisle_label → aisle_segment_id
     operator_id_map: dict[int, int],        # wa_id → operator_id
+    routing_strategy: str = "s_shape",                        # NEW S09: "s_shape" | "largest_gap" | "congestion_aware"
+    aisle_block_probs: "dict[str, float] | None" = None,      # NEW S09: required for "congestion_aware"
+    edge_inflation_factor: float = 3.0,                       # NEW S09: inflation factor ∈ [1.0, 5.0]
 ) -> dict[str, float]:
     """
     Simulate one picking wave using SimPy.
+
+    Parameters (S09 additions)
+    --------------------------
+    routing_strategy : str
+        "s_shape"          — S-shape heuristic (default; unchanged behaviour)
+        "largest_gap"      — Largest-gap heuristic (avoids traversing empty gap)
+        "congestion_aware" — Inflate edge weights for high-probability aisles
+                             before Dijkstra routing; uses aisle_block_probs.
+    aisle_block_probs : dict[str, float] | None
+        Required for routing_strategy="congestion_aware".
+        Maps aisle_label → GBT blocking probability.  Derived from the
+        aisle_features snapshot via predictor.predict_proba() per aisle.
+    edge_inflation_factor : float
+        Multiplier applied to flagged aisle edges (default 3.0).
+        Valid range: [1.0, 5.0] per tech-stack.md hyperparameter grid.
 
     Returns dict of computed metrics (7 keys):
         fulfillment_time_s       : total wave duration in seconds
@@ -99,8 +117,28 @@ def run_wave_simulation(
 
     All PickEvent rows are written to DB within this function.
     CongestionLog rows are written at each aisle entry.
+
+    Backward compatibility: all new parameters have defaults that reproduce
+    the original s_shape behaviour so existing callers need no modification.
     """
     env = simpy.Environment()
+
+    # ── S09: Prepare the routing graph ────────────────────
+    # For "congestion_aware", inflate edge weights once before all picker
+    # processes start.  All other strategies use G unchanged.
+    if routing_strategy == "congestion_aware" and aisle_block_probs is not None:
+        G_routing = inflate_graph_weights(
+            G,
+            aisle_block_probs,
+            inflation_factor=edge_inflation_factor,
+        )
+        logger.debug(
+            f"Congestion-aware routing: inflated graph for wave {wave_id} "
+            f"(factor={edge_inflation_factor}, "
+            f"flagged={sum(1 for p in aisle_block_probs.values() if p >= 0.5)} aisles)"
+        )
+    else:
+        G_routing = G
 
     # ── Build aisle resources ──────────────────────────────
     # One Resource per aisle label (capacity=1 → narrow aisle)
@@ -141,7 +179,14 @@ def run_wave_simulation(
             )
             wa_details[loc_code] = wa_id
 
-        route = s_shape_route(pick_locs)
+        # ── S09: Dispatch routing strategy ───────────────────
+        if routing_strategy == "largest_gap":
+            route = largest_gap_route(pick_locs)
+        else:
+            # "s_shape" (default) and "congestion_aware"
+            # Both use S-shape pick ordering; congestion_aware differs only
+            # in the travel-time graph (G_routing has inflated aisle weights).
+            route = s_shape_route(pick_locs)
 
         for loc_code in route:
             wa_id    = wa_details.get(loc_code)
@@ -153,12 +198,14 @@ def run_wave_simulation(
             seg_id      = aisle_segment_map.get(aisle_label)
 
             # ── Travel to this pick location ─────────────────
-            travel_secs = travel_time_s(G, current_node, loc_code)
+            # congestion_aware uses G_routing (inflated weights for Dijkstra);
+            # all other strategies use G unchanged.
+            travel_secs = travel_time_s(G_routing, current_node, loc_code)
 
             if travel_secs == float("inf"):
                 # Fallback: direct Euclidean estimate
-                src  = G.nodes.get(current_node, {})
-                dest = G.nodes.get(loc_code, {})
+                src  = G_routing.nodes.get(current_node, {})
+                dest = G_routing.nodes.get(loc_code, {})
                 if src and dest:
                     dist_cm = math.sqrt(
                         (dest.get("x", 0) - src.get("x", 0)) ** 2
@@ -234,7 +281,7 @@ def run_wave_simulation(
             current_node = loc_code
 
         # Travel back to depot after all picks in this tour
-        return_secs = travel_time_s(G, current_node, DEPOT)
+        return_secs = travel_time_s(G_routing, current_node, DEPOT)
         if return_secs == float("inf"):
             return_secs = 0.0
         return_cm = return_secs * WALK_SPEED_CM_S
