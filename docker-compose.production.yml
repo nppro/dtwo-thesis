@@ -1,0 +1,27 @@
+# ── Production overrides ──────────────────────────────────────────
+# Optimised workers, restart: always, minimal exposed ports.
+# Port offset +2 from dev defaults.
+# Usage:  make prod
+# ──────────────────────────────────────────────────────────────────
+services:
+  api:
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --workers 4
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  frontend:
+    command: sh -c "npm install && npm run build && npx serve -s build -l 3000"
+    restart: always
+
+  db:
+    restart: always
+
+  simulation:
+    restart: always
+
+  pgadmin:
+    profiles:
+      - debug                        # disabled in production by default

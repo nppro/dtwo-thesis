@@ -11,6 +11,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
+COPY alembic.ini .
+COPY alembic/ ./alembic/
 COPY db/ ./db/
 
 CMD ["python", "db/init_db.py"]

@@ -13,5 +13,6 @@ RUN pip install --no-cache-dir --upgrade pip \
 
 COPY simulation/ ./simulation/
 COPY agents/ ./agents/
+COPY db/ ./db/
 
 CMD ["python", "-m", "simulation.worker"]

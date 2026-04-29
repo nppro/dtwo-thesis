@@ -1,0 +1,17 @@
+# ── Dev overrides ─────────────────────────────────────────────────
+# Hot-reload, source mounts, pgAdmin always on.
+# Usage:  make dev
+# ──────────────────────────────────────────────────────────────────
+services:
+  api:
+    environment:
+      - LOG_LEVEL=DEBUG
+    volumes:
+      - ./api:/app/api               # hot-reload: live source mount
+      - ./agents:/app/agents
+      - ./db:/app/db
+      - ./simulation:/app/simulation
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
+
+  pgadmin:
+    profiles: []                     # pgAdmin always on in dev (no --profile flag needed)

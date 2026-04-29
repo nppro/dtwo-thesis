@@ -9,6 +9,7 @@ Runs on container startup (db_init service in docker-compose).
 import os
 import sys
 import logging
+import pathlib
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -45,7 +46,12 @@ def main() -> None:
     try:
         from alembic.config import Config
         from alembic import command
-        alembic_cfg = Config("alembic.ini")
+
+        # Construct path to alembic.ini relative to this script's location
+        # to avoid issues with the current working directory in Docker.
+        project_root = pathlib.Path(__file__).parent.parent
+        alembic_ini_path = project_root / "alembic.ini"
+        alembic_cfg = Config(str(alembic_ini_path))
         logger.info("Applying Alembic migrations (upgrade head)...")
         command.upgrade(alembic_cfg, "head")
         logger.info("Migrations applied successfully")

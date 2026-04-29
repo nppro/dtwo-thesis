@@ -52,6 +52,65 @@ docker compose --profile debug up
 pgAdmin available at http://localhost:5050
 Default login: `admin@dtwo.local` / `admin`
 
+## Environment Management
+
+All environment operations are managed through the `Makefile`. Run `make help` to see all available targets.
+
+### Start an environment
+
+```bash
+make dev        # development  — http://localhost:8000  (API), :3000 (UI), :5432 (DB)
+make staging    # staging      — http://localhost:8001  (API), :3001 (UI), :5433 (DB)
+make prod       # production   — http://localhost:8002  (API), :3002 (UI), :5434 (DB)
+```
+
+### Stop an environment (data is preserved)
+
+```bash
+make dev-down
+make staging-down
+make prod-down
+```
+
+### Rebuild images without losing data
+
+```bash
+make dev        # re-runs --build; named volumes are untouched
+```
+
+### Reset an environment (deletes all data — requires confirmation)
+
+```bash
+make dev-reset
+```
+
+### Run two environments simultaneously
+
+Each environment uses an isolated named volume (`dtwo_pgdata_dev`, `dtwo_pgdata_staging`,
+`dtwo_pgdata_production`) and a separate Docker network (`dtwo_network_dev`, etc.).
+All three can run side-by-side with no port, volume, or network conflicts.
+
+### Inspect across environments
+
+```bash
+make status     # all running DTWO containers
+make volumes    # all DTWO named volumes
+```
+
+### Default ports
+
+| Environment | API  | Frontend | PostgreSQL | pgAdmin                          |
+|-------------|------|----------|------------|----------------------------------|
+| dev         | 8000 | 3000     | 5432       | 5050 (always on)                 |
+| staging     | 8001 | 3001     | 5433       | 5051 (`make staging-pgadmin`)    |
+| production  | 8002 | 3002     | 5434       | disabled                         |
+
+### Data persistence guarantee
+
+`docker-compose up --build` only rebuilds image layers — it **never** touches named volumes.
+Data is destroyed only by a `*-reset` target, which prompts you to type `yes` first.
+Never run `docker compose down -v` directly.
+
 ## Repository Structure
 
 ```

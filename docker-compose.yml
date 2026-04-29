@@ -9,7 +9,7 @@ services:
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
-      - dtwo_pgdata:/var/lib/postgresql/data
+      - dtwo_pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 10s
@@ -24,7 +24,7 @@ services:
     build:
       context: .
       dockerfile: db/Dockerfile
-    env_file: .env
+    env_file: .env.${ENV:-dev}
     depends_on:
       db:
         condition: service_healthy
@@ -40,7 +40,7 @@ services:
       dockerfile: api/Dockerfile
     ports:
       - "${API_PORT:-8000}:8000"
-    env_file: .env
+    env_file: .env.${ENV:-dev}
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
@@ -63,7 +63,7 @@ services:
     build:
       context: .
       dockerfile: simulation/Dockerfile
-    env_file: .env
+    env_file: .env.${ENV:-dev}
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
@@ -78,7 +78,7 @@ services:
     image: node:20-alpine
     working_dir: /app
     ports:
-      - "3000:3000"
+      - "${FRONTEND_PORT:-3000}:3000"
     volumes:
       - ./frontend:/app
     command: sh -c "npm install && npm start"
@@ -92,7 +92,7 @@ services:
       PGADMIN_DEFAULT_EMAIL: admin@dtwo.local
       PGADMIN_DEFAULT_PASSWORD: admin
     ports:
-      - "5050:80"
+      - "${PGADMIN_PORT:-5050}:80"
     depends_on:
       db:
         condition: service_healthy
@@ -104,9 +104,9 @@ services:
 
 networks:
   dtwo_network:
-    name: dtwo_network
+    name: dtwo_network_${ENV:-dev}
     driver: bridge
 
 volumes:
   dtwo_pgdata:
-    name: dtwo_pgdata
+    name: dtwo_pgdata_${ENV:-dev}
