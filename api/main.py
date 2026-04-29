@@ -20,12 +20,12 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from agents.congestion_predictor import CongestionPredictor
+from config import MODEL_PATH
 from db.session import SyncSessionLocal
 from simulation.warehouse_graph import build_graph
 
@@ -35,11 +35,6 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("dtwo.api")
-
-# ── Paths ──────────────────────────────────────────────────────────────────────
-NAV_CSV    = Path(__file__).resolve().parents[2] / \
-             "datasets/footwear_warehouse/Support_Points_Navigation.csv"
-MODEL_PATH = Path(__file__).resolve().parent / "data/models/gbt_predictor.pkl"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -58,7 +53,7 @@ async def lifespan(app: FastAPI):
     # Warehouse graph
     try:
         with SyncSessionLocal() as session:
-            app.state.graph = build_graph(session, NAV_CSV)
+            app.state.graph = build_graph(session)
         logger.info(
             f"Warehouse graph loaded: "
             f"{app.state.graph.number_of_nodes()} nodes, "

@@ -28,7 +28,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from db.models import (
-    CustomerOrder, Operator, OrderLine,
+    CustomerOrder, NavigationWaypoint, Operator, OrderLine,
     PickingWave, Product, StorageLocation, WaveAssignment,
 )
 from db.session import get_sync_session
@@ -480,6 +480,38 @@ def _bulk_upsert(
     )
 
 
+# ── PASS 5: Navigation Waypoints ─────────────────────────
+
+def ingest_nav_waypoints(
+    nav_csv_path: Path,
+    session: Session,
+    batch_size: int,
+) -> int:
+    """
+    Parse Support_Points_Navigation.csv and upsert into nav_waypoints.
+
+    Uses load_nav_waypoints() from simulation.warehouse_graph (already public).
+    After this runs once, the CSV is never needed again at runtime.
+
+    Returns number of rows processed.
+    """
+    from simulation.warehouse_graph import load_nav_waypoints
+
+    waypoints = load_nav_waypoints(nav_csv_path)   # {label: (x, y)}
+    rows = []
+    for label, (x, y) in waypoints.items():
+        corridor = label.split("-")[0]             # "LC", "CC", "RC"
+        rows.append({"label": label, "x_cm": x, "y_cm": y, "corridor": corridor})
+
+    _bulk_upsert(
+        session, NavigationWaypoint, rows,
+        conflict_cols=["label"], batch_size=batch_size
+    )
+    session.flush()
+    logger.info(f"Nav waypoints ingested: {len(rows)}")
+    return len(rows)
+
+
 # ── Dry-run validation (no DB connection needed) ──────────
 
 def dry_run_validation(data_dir: Path) -> None:
@@ -577,6 +609,14 @@ def run_ingestion(
             location_map, order_map, product_map,
             session, batch_size
         )
+
+        # PASS 5 — navigation waypoints (no FK dependencies)
+        # Derive path from data_dir — same folder as the other footwear CSVs.
+        # Do NOT import from config here; config.FOOTWEAR_DATA_PATH may be set
+        # to the Docker path (/app/datasets/...) via .env even in local runs.
+        logger.info("── PASS 5: nav_waypoints")
+        nav_csv = data_dir / "Support_Points_Navigation.csv"
+        ingest_nav_waypoints(nav_csv, session, batch_size)
 
         session.commit()
         logger.info("Transaction committed successfully")

@@ -1,11 +1,25 @@
 # ── Staging overrides ─────────────────────────────────────────────
 # Mirrors production — no hot-reload, INFO logging, port offset +1.
+# env_file is hardcoded here (not variable-substituted).
 # Usage:  make staging
 #         make staging-pgadmin   (enables pgAdmin on port 5051)
 # ──────────────────────────────────────────────────────────────────
 services:
+  db_init:
+    env_file: .env.staging
+    environment:
+      ENVIRONMENT: staging
+
   api:
+    env_file: .env.staging
+    environment:
+      ENVIRONMENT: staging
     command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --workers 2
+
+  simulation:
+    env_file: .env.staging
+    environment:
+      ENVIRONMENT: staging
 
   frontend:
     command: sh -c "npm install && npm start"

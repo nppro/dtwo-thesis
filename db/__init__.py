@@ -1,5 +1,5 @@
 """
-DTWO db package — exports Base and all 12 ORM models.
+DTWO db package — exports Base and all 13 ORM models.
 Import from here to ensure all models are registered
 with Base.metadata before Alembic autogenerate runs.
 """
@@ -8,6 +8,7 @@ from db.models import (
     AisleSegment,
     CongestionLog,
     CustomerOrder,
+    NavigationWaypoint,
     Operator,
     OrderLine,
     PickEvent,
@@ -24,6 +25,7 @@ __all__ = [
     "AisleSegment",
     "CongestionLog",
     "CustomerOrder",
+    "NavigationWaypoint",
     "Operator",
     "OrderLine",
     "PickEvent",

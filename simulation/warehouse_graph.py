@@ -84,19 +84,36 @@ def load_nav_waypoints(nav_csv_path: Path) -> dict[str, tuple[float, float]]:
     return waypoints
 
 
+def _load_nav_waypoints_from_db(session: "Session") -> dict[str, tuple[float, float]]:
+    """Load navigation waypoints from nav_waypoints table.
+
+    Returns {label: (x_cm, y_cm)}.
+    Raises RuntimeError if the table is empty (ingest hasn't run yet).
+    """
+    from db.models import NavigationWaypoint
+    rows = session.query(NavigationWaypoint).all()
+    if not rows:
+        raise RuntimeError(
+            "nav_waypoints table is empty — run 'python -m scripts.ingest' first."
+        )
+    return {row.label: (row.x_cm, row.y_cm) for row in rows}
+
+
 def build_graph(
     session: "Session",
-    nav_csv_path: Path,
 ) -> nx.Graph:
     """
     Build and return the warehouse layout graph.
 
     Steps:
     1. Load all storage locations from DB as "loc" nodes
-    2. Load navigation waypoints from CSV as "nav" nodes
+    2. Load navigation waypoints from DB as "nav" nodes
     3. Connect consecutive locations within each aisle (sorted by y_cm)
     4. Connect each aisle's ends to nearest corridor waypoints
     5. Connect corridor waypoints sequentially along each corridor
+
+    Note: nav_waypoints must be populated first via scripts/ingest.py.
+    No CSV file is required at runtime.
     """
     from db.models import StorageLocation
 
@@ -114,8 +131,8 @@ def build_graph(
             loc_id=loc.id,
         )
 
-    # ── Step 2: navigation waypoint nodes ──────────────────
-    waypoints = load_nav_waypoints(nav_csv_path)
+    # ── Step 2: navigation waypoint nodes (from DB) ────────
+    waypoints = _load_nav_waypoints_from_db(session)
     for label, (x, y) in waypoints.items():
         G.add_node(label, node_type="nav", x=x, y=y, z=1.0)
 

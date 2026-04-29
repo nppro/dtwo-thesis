@@ -8,18 +8,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY codebase/requirements.txt .
+COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
-COPY codebase/alembic.ini .
-COPY codebase/alembic/ ./alembic/
-COPY codebase/api/ ./api/
-COPY codebase/agents/ ./agents/
-COPY codebase/db/ ./db/
-COPY codebase/simulation/ ./simulation/
-COPY codebase/data/models/ ./api/data/models/
-COPY datasets/ ./datasets/
+COPY alembic.ini .
+COPY alembic/ ./alembic/
+COPY config.py .
+COPY api/ ./api/
+COPY agents/ ./agents/
+COPY db/ ./db/
+COPY simulation/ ./simulation/
 
 EXPOSE 8000
 

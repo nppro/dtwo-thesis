@@ -31,11 +31,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("dtwo.smoke_test")
 
-# Path relative to project/codebase/ (working directory when invoked
-# via `python -m scripts.run_smoke_test`)
-NAV_CSV = Path(__file__).resolve().parents[2] / (
-    "datasets/footwear_warehouse/Support_Points_Navigation.csv"
-)
+# NAV_CSV removed — nav_waypoints are now in DB after ingest (S12).
 
 
 def main() -> None:
@@ -49,10 +45,6 @@ def main() -> None:
         help="Specific wave number to simulate (default: first in DB)",
     )
     args = parser.parse_args()
-
-    if not NAV_CSV.exists():
-        logger.error(f"Navigation CSV not found: {NAV_CSV}")
-        sys.exit(1)
 
     with get_sync_session() as session:
         # ── Load one wave ─────────────────────────────────────
@@ -107,9 +99,9 @@ def main() -> None:
         operator_id  = wave.operator_id or 1
         operator_id_map = {wa.id: operator_id for wa in assignments}
 
-        # ── Build warehouse graph ─────────────────────────────
+        # ── Build warehouse graph (reads nav_waypoints from DB) ──────────────
         logger.info("Building warehouse graph...")
-        G = build_graph(session, NAV_CSV)
+        G = build_graph(session)
         logger.info(
             f"  Graph: {G.number_of_nodes()} nodes, "
             f"{G.number_of_edges()} edges"

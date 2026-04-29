@@ -63,8 +63,7 @@ logging.basicConfig(
 logger = logging.getLogger("dtwo.scripts.run_rq2_ablation")
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-NAV_CSV       = Path(__file__).resolve().parents[2] / \
-                "datasets/footwear_warehouse/Support_Points_Navigation.csv"
+# NAV_CSV removed — nav_waypoints are now in DB after ingest (S12).
 MODEL_PATH    = Path("data/models/gbt_predictor.pkl")
 OUTPUT_DIR    = Path(__file__).resolve().parents[3] / "output" / "results"
 OUTPUT_CSV    = OUTPUT_DIR / "rq2_ablation.csv"
@@ -375,14 +374,9 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
         print(f"  Loading top {n_waves} waves by WaveAssignment count …")
         wave_ids = _load_top_n_waves(session, n_waves)
 
-        # ── Step 2: Build warehouse graph ─────────────────────────────────────
-        if not NAV_CSV.exists():
-            raise FileNotFoundError(
-                f"Navigation CSV not found: {NAV_CSV}\n"
-                "Ensure datasets/footwear_warehouse/ is populated."
-            )
+        # ── Step 2: Build warehouse graph (reads nav_waypoints from DB) ──────────
         print("  Building warehouse graph …")
-        G = build_graph(session, NAV_CSV)
+        G = build_graph(session)
 
         # ── Step 3: Build all maps ─────────────────────────────────────────────
         print("  Building pick_location_map, operator_id_map, quantity_map …")
@@ -446,7 +440,6 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
                 pick_location_map=pick_location_map,
                 operator_id_map=operator_id_map,
                 quantity_map=quantity_map,
-                nav_csv_path=NAV_CSV,
                 predictor_path=MODEL_PATH,
                 aisle_features_map=aisle_features_map,
                 location_aisle_map=location_aisle_map,

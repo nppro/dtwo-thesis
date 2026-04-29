@@ -66,8 +66,17 @@ staging-reset:              ## ⚠ DELETE all staging data and restart fresh
 	$(call compose,staging) up --build -d
 
 # ── Production ─────────────────────────────────────────────────────
+.PHONY: prod-check
+prod-check:                 ## Verify .env.production exists before deploying
+	@test -f .env.production || \
+	  (echo "ERROR: .env.production not found." && \
+	   echo "Copy .env.production.example → .env.production and fill secrets." && \
+	   exit 1)
+	@echo ".env.production found — proceeding with production deploy"
+	$(call compose,production) up --build -d
+
 .PHONY: prod
-prod:                       ## Start production environment
+prod:                       ## Start production environment (no pre-flight check)
 	$(call compose,production) up --build -d
 
 .PHONY: prod-down
