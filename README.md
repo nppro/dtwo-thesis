@@ -56,7 +56,7 @@ docker compose up
 ```
 
 API docs available at: http://localhost:8000/docs
-Health check: http://localhost:8000/health/ping
+Health check: http://localhost:8000/api/health/ping
 
 ## Data Pipeline — Step by Step
 
