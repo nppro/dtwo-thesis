@@ -20,12 +20,12 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from agents.congestion_predictor import CongestionPredictor
+from config import MODEL_PATH
 from db.session import SyncSessionLocal
 from simulation.warehouse_graph import build_graph
 
@@ -35,11 +35,6 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("dtwo.api")
-
-# ── Paths ──────────────────────────────────────────────────────────────────────
-NAV_CSV    = Path(__file__).resolve().parents[2] / \
-             "datasets/footwear_warehouse/Support_Points_Navigation.csv"
-MODEL_PATH = Path(__file__).resolve().parent / "data/models/gbt_predictor.pkl"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -58,7 +53,7 @@ async def lifespan(app: FastAPI):
     # Warehouse graph
     try:
         with SyncSessionLocal() as session:
-            app.state.graph = build_graph(session, NAV_CSV)
+            app.state.graph = build_graph(session)
         logger.info(
             f"Warehouse graph loaded: "
             f"{app.state.graph.number_of_nodes()} nodes, "
@@ -112,10 +107,10 @@ app.add_middleware(
 # ── Routers ────────────────────────────────────────────────────────────────────
 from api.routes import health, optimizer, simulation, warehouse  # noqa: E402
 
-app.include_router(health.router,     prefix="/health",     tags=["health"])
-app.include_router(simulation.router, prefix="/simulation", tags=["simulation"])
-app.include_router(optimizer.router,  prefix="/optimizer",  tags=["optimizer"])
-app.include_router(warehouse.router,  prefix="/warehouse",  tags=["warehouse"])
+app.include_router(health.router,     prefix="/api/health",     tags=["health"])
+app.include_router(simulation.router, prefix="/api/simulation", tags=["simulation"])
+app.include_router(optimizer.router,  prefix="/api/optimizer",  tags=["optimizer"])
+app.include_router(warehouse.router,  prefix="/api/warehouse",  tags=["warehouse"])
 
 
 # ── Root redirect hint ─────────────────────────────────────────────────────────
@@ -125,5 +120,5 @@ async def root():
         "service": "dtwo-api",
         "version": "1.0.0",
         "docs": "/docs",
-        "health": "/health/ping",
+        "health": "/api/health/ping",
     }

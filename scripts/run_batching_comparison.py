@@ -66,8 +66,7 @@ from simulation.warehouse_graph import build_graph   # S09: was build_warehouse_
 # ── Configuration ─────────────────────────────────────────────────────────────
 # DATABASE_URL is read from the environment (or .env) by db/session.py.
 # No credentials are hardcoded here.
-NAV_CSV    = Path(__file__).resolve().parents[2] / \
-             "datasets/footwear_warehouse/Support_Points_Navigation.csv"
+# NAV_CSV removed — nav_waypoints are now in DB after ingest (S12).
 MODEL_PATH = Path("data/models/gbt_predictor.pkl")
 PENALTY_WEIGHT = 0.5   # λ for conditions (b) and (d)
 
@@ -281,13 +280,10 @@ def main() -> None:
             if aisle not in proba_cache:
                 proba_cache[aisle] = 0.0
 
-        # ── Load warehouse graph ──────────────────────────────────────────────
+        # ── Load warehouse graph (reads nav_waypoints from DB) ───────────────
         print("  Building warehouse graph …")
         try:
-            if NAV_CSV.exists():
-                G = build_graph(session, NAV_CSV)
-            else:
-                raise FileNotFoundError(f"Navigation CSV not found: {NAV_CSV}")
+            G = build_graph(session)
         except Exception as exc:
             print(f"  WARNING: Could not build warehouse graph ({exc}).")
             print("  Condition (d) will fall back to FCFS.")

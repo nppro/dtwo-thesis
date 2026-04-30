@@ -69,10 +69,7 @@ logging.basicConfig(
 logger = logging.getLogger("dtwo.scripts.generate_training_data")
 
 # ── Configuration ──────────────────────────────────────────────────────────────
-NAV_CSV_PATH: Path = (
-    Path(__file__).resolve().parents[2]
-    / "datasets/footwear_warehouse/Support_Points_Navigation.csv"
-)
+# NAV_CSV_PATH removed — nav_waypoints are now in DB after ingest (S12).
 # Select all available waves (capped at actual count in DB)
 N_WAVES: int = 10_000
 # Waves per simulation run — batching creates multiple concurrent pickers,
@@ -95,9 +92,9 @@ class _WAProxy:
 def main() -> None:  # noqa: C901
     session = SyncSessionLocal()
     try:
-        # ── 1. Build warehouse layout graph ─────────────────────────────────
+        # ── 1. Build warehouse layout graph (reads nav_waypoints from DB) ───────
         logger.info("Building warehouse layout graph…")
-        G = build_graph(session, NAV_CSV_PATH)
+        G = build_graph(session)
 
         # ── 2. Build aisle_segment_map: aisle_label → segment_id ────────────
         aisle_segments = session.query(AisleSegment).all()

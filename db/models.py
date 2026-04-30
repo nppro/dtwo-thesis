@@ -473,3 +473,22 @@ class SimulationMetric(Base):
             f"<SimulationMetric run={self.run_id} "
             f"{self.metric_name}={self.value}>"
         )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# MODEL 13 — NavigationWaypoint
+# Populated once by scripts/ingest.py from Support_Points_Navigation.csv.
+# After ingest runs, build_graph() reads waypoints from DB — no CSV at runtime.
+# ──────────────────────────────────────────────────────────────────────────────
+
+class NavigationWaypoint(Base):
+    __tablename__ = "nav_waypoints"
+
+    id:       Mapped[int]   = mapped_column(Integer, primary_key=True, autoincrement=True)
+    label:    Mapped[str]   = mapped_column(String,  unique=True, nullable=False)  # "LC-01"
+    x_cm:     Mapped[float] = mapped_column(Float,   nullable=False)
+    y_cm:     Mapped[float] = mapped_column(Float,   nullable=False)
+    corridor: Mapped[str]   = mapped_column(String,  nullable=False)  # "LC" | "CC" | "RC"
+
+    def __repr__(self) -> str:
+        return f"<NavWaypoint {self.label} ({self.x_cm},{self.y_cm})>"

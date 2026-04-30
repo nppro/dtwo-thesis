@@ -45,7 +45,7 @@ Usage (S09 / S10 interface):
         pick_location_map=pick_location_map,
         operator_id_map=operator_id_map,
         quantity_map=quantity_map,
-        nav_csv_path=NAV_CSV,
+        # nav_csv_path deprecated (S12) — nav_waypoints now in DB
         predictor_path=Path("data/models/gbt_predictor.pkl"),
         aisle_features_map=aisle_features_map,
         location_aisle_map=location_aisle_map,
@@ -127,7 +127,7 @@ def run_replications(
     pick_location_map: dict[int, dict[int, str]],
     operator_id_map: dict[int, dict[int, int]],
     quantity_map: dict[int, dict[int, int]],                           # S09 NEW: wave_id → {wa_id: quantity_to_pick}
-    nav_csv_path: Path,
+    nav_csv_path: "Path | None" = None,                               # S12: deprecated — nav_waypoints now in DB; kept for backward compat
     predictor_path: "Path | None" = None,                              # S09 NEW: path to gbt_predictor.pkl
     aisle_features_map: "dict[int, dict[str, object]] | None" = None, # S09 NEW: wave_id → aisle_label → AisleFeatures
     location_aisle_map: "dict[str, str] | None" = None,               # S09 NEW: original_location → aisle_label
@@ -154,9 +154,9 @@ def run_replications(
     quantity_map : dict[int, dict[int, int]]   [S09]
         Maps wave_id → {wa_id: quantity_to_pick}.  Used to build accurate
         _WA proxy objects so batching conditions (b)–(d) see real quantities.
-    nav_csv_path : Path
-        Path to Support_Points_Navigation.csv (used for logging only;
-        graph already built by caller).
+    nav_csv_path : Path | None
+        Deprecated (S12) — nav_waypoints are now loaded from DB by build_graph().
+        Kept as optional parameter for backward compatibility; ignored at runtime.
     predictor_path : Path | None   [S09]
         Path to gbt_predictor.pkl.  Loaded once per call (not per replication).
         Required for batching_algo in {"posthoc_penalty", "ml_predictive"}.

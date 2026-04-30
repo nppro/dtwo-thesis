@@ -4,12 +4,12 @@ DTWO Database Session Factories
 Dual-engine setup using psycopg3 (psycopg[binary]>=3.3.2).
 Same DATABASE_URL works for both sync and async with psycopg3.
 DO NOT use asyncpg — it has been removed from this project at S02.
+
+DATABASE_URL is resolved by config.py (pydantic-settings, S12).
+Priority: shell env var > .env.local > .env > pydantic default.
 """
 from __future__ import annotations
 
-import os
-
-from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -18,11 +18,10 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import Session, sessionmaker
 
+from config import settings
 from db.base import Base  # noqa: F401
 
-load_dotenv()
-
-DATABASE_URL: str = os.environ["DATABASE_URL"]
+DATABASE_URL: str = settings.database_url
 # Must be: postgresql+psycopg://user:password@host:5432/db
 # psycopg3 selects sync or async dialect automatically
 

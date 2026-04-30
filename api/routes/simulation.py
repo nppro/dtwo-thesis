@@ -23,8 +23,6 @@ import logging
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
-from pathlib import Path
-
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from sqlalchemy import select, text
 
@@ -44,17 +42,13 @@ from db.models import (
     StorageLocation,
     WaveAssignment,
 )
+from config import MODEL_PATH
 from db.session import SyncSessionLocal
 from simulation.replication_runner import ReplicationConfig, aggregate_metrics, run_replications
 
 logger = logging.getLogger("dtwo.api.simulation")
 
 router = APIRouter()
-
-# ── Paths (same convention as experiment scripts) ─────────────────────────────
-NAV_CSV    = Path(__file__).resolve().parents[3] / \
-             "datasets/footwear_warehouse/Support_Points_Navigation.csv"
-MODEL_PATH = Path(__file__).resolve().parents[2] / "data/models/gbt_predictor.pkl"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -128,7 +122,7 @@ def _run_simulation_sync(
 
             # ── Build graph ────────────────────────────────────────────────────
             from simulation.warehouse_graph import build_graph
-            G = build_graph(session, NAV_CSV) if NAV_CSV.exists() else None
+            G = build_graph(session)
 
             # ── Run one replication ────────────────────────────────────────────
             config = ReplicationConfig(
@@ -155,7 +149,6 @@ def _run_simulation_sync(
                 pick_location_map=dict(pick_location_map),
                 operator_id_map=dict(operator_id_map),
                 quantity_map=dict(quantity_map),
-                nav_csv_path=NAV_CSV,
                 predictor_path=predictor_path,
                 aisle_features_map=aisle_features_map,
                 location_aisle_map=location_aisle_map,

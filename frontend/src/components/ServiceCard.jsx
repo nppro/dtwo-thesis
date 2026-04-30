@@ -26,6 +26,9 @@ const STATUS_CONFIG = {
 }
 
 export default function ServiceCard({ name, icon, status, detail, version }) {
+
+  console.log({ name, icon, status, detail, version });
+
   const Icon   = ICONS[icon] ?? Server
   const config = STATUS_CONFIG[status] ?? STATUS_CONFIG.loading
 
@@ -41,7 +44,7 @@ export default function ServiceCard({ name, icon, status, detail, version }) {
           />
           <span className="font-semibold text-sm">{name}</span>
         </div>
-        <span className="version-badge">{version}</span>
+        {/* <span className="version-badge">{version}</span> */}
       </div>
 
       {/* Status row */}

@@ -9,7 +9,7 @@ services:
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
-      - dtwo_pgdata:/var/lib/postgresql/data
+      - dtwo_pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 10s
@@ -24,12 +24,17 @@ services:
     build:
       context: .
       dockerfile: db/Dockerfile
-    env_file: .env
+    # env_file and ENVIRONMENT are set in docker-compose.dev/staging/production.yml.
+    # POSTGRES_HOST is set here so DATABASE_URL is always computed correctly
+    # even when only the base compose file is used.
+    environment:
+      POSTGRES_HOST: db
     depends_on:
       db:
         condition: service_healthy
     volumes:
       - ./data:/app/data
+      - ../datasets:/app/datasets:ro   # ingest only — CSVs needed here, not at runtime
     restart: "no"
     networks:
       - dtwo_network
@@ -40,17 +45,20 @@ services:
       dockerfile: api/Dockerfile
     ports:
       - "${API_PORT:-8000}:8000"
-    env_file: .env
+    # env_file and ENVIRONMENT are set in docker-compose.dev/staging/production.yml.
+    environment:
+      POSTGRES_HOST: db
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
+      # No dataset mount — stateless after ingest
     depends_on:
       db:
         condition: service_healthy
       db_init:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health/ping"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -63,10 +71,13 @@ services:
     build:
       context: .
       dockerfile: simulation/Dockerfile
-    env_file: .env
+    # env_file and ENVIRONMENT are set in docker-compose.dev/staging/production.yml.
+    environment:
+      POSTGRES_HOST: db
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
+      # No dataset mount — stateless after ingest
     depends_on:
       api:
         condition: service_healthy
@@ -78,7 +89,7 @@ services:
     image: node:20-alpine
     working_dir: /app
     ports:
-      - "3000:3000"
+      - "${FRONTEND_PORT:-3000}:3000"
     volumes:
       - ./frontend:/app
     command: sh -c "npm install && npm start"
@@ -92,7 +103,7 @@ services:
       PGADMIN_DEFAULT_EMAIL: admin@dtwo.local
       PGADMIN_DEFAULT_PASSWORD: admin
     ports:
-      - "5050:80"
+      - "${PGADMIN_PORT:-5050}:80"
     depends_on:
       db:
         condition: service_healthy
@@ -104,9 +115,9 @@ services:
 
 networks:
   dtwo_network:
-    name: dtwo_network
+    name: dtwo_network_${ENV:-dev}
     driver: bridge
 
 volumes:
   dtwo_pgdata:
-    name: dtwo_pgdata
+    name: dtwo_pgdata_${ENV:-dev}

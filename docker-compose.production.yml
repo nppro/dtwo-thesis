@@ -1,0 +1,39 @@
+# ── Production overrides ──────────────────────────────────────────
+# Optimised workers, restart: always, minimal exposed ports.
+# env_file is hardcoded here (not variable-substituted).
+# Port offset +2 from dev defaults.
+# Usage:  make prod
+# ──────────────────────────────────────────────────────────────────
+services:
+  db_init:
+    env_file: .env.production
+    environment:
+      ENVIRONMENT: production
+
+  api:
+    env_file: .env.production
+    environment:
+      ENVIRONMENT: production
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --workers 4
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  simulation:
+    env_file: .env.production
+    environment:
+      ENVIRONMENT: production
+    restart: always
+
+  frontend:
+    command: sh -c "npm install && npm run build && npx serve -s build -l 3000"
+    restart: always
+
+  db:
+    restart: always
+
+  pgadmin:
+    profiles:
+      - debug                        # disabled in production by default
