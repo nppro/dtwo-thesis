@@ -323,6 +323,12 @@ def run_replications(
             }
 
         # ── Run simulation ────────────────────────────────────
+        # S11 fix: congestion_penalty_weight is now forwarded to run_wave_simulation()
+        # so that inflate_graph_weights() can apply the correct additive penalty.
+        # Sequential condition passes congestion_penalty_weight=0.5 for batching
+        # but routing_algo="s_shape" so G_routing=G (no inflation regardless).
+        # DTWO joint passes congestion_penalty_weight=1.5 with routing_algo=
+        # "congestion_aware" → full additive edge inflation active.
         metrics = run_wave_simulation(
             wave_id=wave_id,
             simulation_run_id=sim_run.id,
@@ -334,6 +340,7 @@ def run_replications(
             operator_id_map=wave_op_map,
             routing_strategy=config.routing_algo,
             aisle_block_probs=aisle_block_probs,
+            congestion_penalty_weight=config.congestion_penalty_weight,  # S11 fix
             edge_inflation_factor=config.edge_inflation_factor,
         )
 

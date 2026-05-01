@@ -54,6 +54,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 from sqlalchemy import text
 
 from agents.batching import compute_aisle_features_snapshot
+from config import MODEL_PATH, OUTPUT_DIR
 from db.models import AisleSegment, StorageLocation, WaveAssignment
 from db.session import SyncSessionLocal
 from simulation.warehouse_graph import build_graph
@@ -67,17 +68,18 @@ logging.basicConfig(
 logger = logging.getLogger("dtwo.scripts.run_rq1_joint")
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-# NAV_CSV removed — nav_waypoints are now in DB after ingest (S12).
-MODEL_PATH = Path("data/models/gbt_predictor.pkl")
-OUTPUT_DIR = Path(__file__).resolve().parents[3] / "output" / "results"
+# MODEL_PATH and OUTPUT_DIR are now imported from config.py for consistency.
 OUTPUT_CSV = OUTPUT_DIR / "rq1_joint.csv"
 
 # ── RQ1 three conditions ───────────────────────────────────────────────────────
 # (condition_label, batching_algo, routing_algo, penalty_weight)
+# S11 fix: dtwo_joint penalty_weight raised 0.5 → 1.5 so the congestion
+# penalty term actively steers batches away from predicted hot aisles rather
+# than acting as a minor tie-breaker that the savings objective overrides.
 RQ1_CONDITIONS: list[tuple[str, str, str, float]] = [
     ("fcfs_baseline", "fcfs",          "s_shape",          0.0),
     ("sequential",    "ml_predictive", "s_shape",          0.5),
-    ("dtwo_joint",    "ml_predictive", "congestion_aware", 0.5),
+    ("dtwo_joint",    "ml_predictive", "congestion_aware", 1.5),
 ]
 
 _SEP = "─" * 88
@@ -344,7 +346,7 @@ def _save_csv(all_condition_results: list[tuple[str, list[dict]]]) -> None:
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
-def main(n_waves: int = 10, n_reps: int = 50) -> None:
+def main(n_waves: int = 50, n_reps: int = 50) -> None:
     t_start = time.perf_counter()
 
     print()
@@ -388,6 +390,48 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
             )
         print(f"  GBT predictor at {MODEL_PATH} ✓")
 
+        # ── Step 5b: Merge all loaded waves into one super-wave (S11 fix) ─────
+        # ROOT CAUSE FIX: with waves run one-at-a-time each wave produced only
+        # 2–4 concurrent batches/pickers across 17 aisles — too sparse for any
+        # aisle collisions.  Merging all N waves into a single super-wave means
+        # all pickers (≥15–20) launch simultaneously at T=0, guaranteeing
+        # enough density to force aisle-level blocking events.
+        #
+        # TROLLEY_CAPACITY=27 → expected pickers ≈ total_WAs // 27 + 1
+        # 50 waves × ~100 WAs avg → ~185 concurrent pickers across 17 aisles
+        # → expected aisle queue depth ≈ 10–11 → congestion_index 10–20 %
+        #
+        # The super-wave uses wave_id = SUPER_WAVE_ID (-999) which is synthetic
+        # and does not require a row in picking_waves; SimulationRun has no
+        # wave_id FK so the DB insert is safe.
+        SUPER_WAVE_ID = -999
+        _merged_pick: dict[int, str] = {}
+        _merged_op:   dict[int, int] = {}
+        _merged_qty:  dict[int, int] = {}
+        for _wid in wave_ids:
+            _merged_pick.update(pick_location_map.get(_wid, {}))
+            _merged_op.update(operator_id_map.get(_wid, {}))
+            _merged_qty.update(quantity_map.get(_wid, {}))
+
+        # AisleFeatures snapshot: use the largest wave's snapshot as a
+        # representative baseline (adequate for GBT batching input).
+        _merged_aisle_feats = aisle_features_map.get(wave_ids[0], {})
+
+        # Replace all maps with the single merged super-wave
+        wave_ids          = [SUPER_WAVE_ID]
+        pick_location_map = {SUPER_WAVE_ID: _merged_pick}
+        operator_id_map   = {SUPER_WAVE_ID: _merged_op}
+        quantity_map      = {SUPER_WAVE_ID: _merged_qty}
+        aisle_features_map = {SUPER_WAVE_ID: _merged_aisle_feats}
+
+        n_merged = len(_merged_pick)
+        expected_pickers = n_merged // 27 + 1
+        print(
+            f"  Super-wave created: {n_merged} WAs from {n_waves} waves "
+            f"→ ~{expected_pickers} concurrent pickers "
+            f"(TROLLEY_CAPACITY=27)"
+        )
+
         # ── Step 6: Run 3 conditions ──────────────────────────────────────────
         all_condition_results: list[tuple[str, list[dict]]] = []
         summaries: list[dict] = []
@@ -406,9 +450,9 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
                 condition_label=condition_label,
                 batching_algo=batching_algo,
                 routing_algo=routing_algo,
-                wave_release_strategy="fixed_10min",
+                wave_release_strategy="simultaneous",   # all pickers launch at T=0
                 congestion_penalty_weight=penalty_weight,
-                edge_inflation_factor=3.0,
+                edge_inflation_factor=480.0,            # S11: calibrated to BASE_PICK_TIME_S × WALK_SPEED_CM_S / congestion_penalty_weight
                 dataset="footwear",
                 n_replications=n_reps,
                 random_seed_base=1000,
@@ -480,6 +524,7 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
         f"({elapsed_total / 60:.1f} minutes)"
     )
     print()
+    return str(OUTPUT_CSV)
 
 
 # ── CLI entry point ────────────────────────────────────────────────────────────
@@ -491,8 +536,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--waves",
         type=int,
-        default=10,
-        help="Number of waves to sample (largest by WA count; default: 10)",
+        default=50,
+        help="Number of waves to load and merge into the super-wave (default: 50)",
     )
     parser.add_argument(
         "--reps",

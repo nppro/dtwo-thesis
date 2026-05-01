@@ -425,7 +425,7 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
                 routing_algo=routing_algo,
                 wave_release_strategy="fixed_10min",
                 congestion_penalty_weight=penalty_weight,
-                edge_inflation_factor=3.0,
+                edge_inflation_factor=480.0,            # calibrated: BASE_PICK_TIME_S × WALK_SPEED_CM_S / congestion_penalty_weight
                 dataset="footwear",
                 n_replications=n_reps,
                 random_seed_base=1000,

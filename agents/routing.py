@@ -168,71 +168,113 @@ def largest_gap_route(
     return route
 
 
-# ── Congestion-aware edge-weight inflation (S09) ───────────────────────────────
+# ── Congestion-aware edge-weight inflation (S11 refactor) ─────────────────────
 
 def inflate_graph_weights(
     G: "nx.Graph",
-    aisle_block_probs: dict[str, float],   # aisle_label → GBT blocking probability
-    inflation_factor: float = 3.0,          # edge weight multiplier for flagged aisles
-    threshold: float = 0.5,                 # probability above which aisle is "flagged"
+    aisle_block_probs: dict[str, float],
+    congestion_penalty_weight: float = 0.0,
+    inflation_factor: float = 5.0,
 ) -> "nx.Graph":
     """
-    Return a copy of G with edge weights inflated for high-congestion aisles.
+    Return a copy of G with additive congestion penalties applied to aisle edges.
 
-    For each edge whose 'aisle_label' attribute matches a flagged aisle
-    (predict_proba ≥ threshold), multiply its 'weight' by inflation_factor.
-    Edges without an 'aisle_label' attribute (corridor edges) are unchanged.
+    Formula (applied per aisle edge)
+    ---------------------------------
+        new_weight = base_distance
+                     + (blocking_probability * congestion_penalty_weight
+                        * inflation_factor)
 
-    The inflated graph is used by run_wave_simulation() to steer pickers
-    away from congested aisles when alternative paths exist via corridors.
+    Design
+    ------
+    - CONTINUOUS penalty: every aisle edge receives a penalty proportional to
+      its GBT-predicted blocking probability.  No binary threshold — even a
+      low-probability aisle incurs a small cost, steering Dijkstra toward less
+      contested routes gradually rather than via a hard cut-off.
+    - ADDITIVE: the penalty is added to the base distance in centimetres so
+      that corridor detours (which add real physical distance) compete fairly
+      with predicted aisle delay.
+    - Condition gating: ``congestion_penalty_weight = 0.0`` bypasses inflation
+      entirely (fast-path: returns a plain copy).  The sequential condition
+      passes 0.0; the DTWO joint condition passes 1.5.  This guarantees strict
+      condition separation at the routing layer without any if-branch in the
+      caller.
+    - SimPy safety: always operates on G.copy() so the shared base graph is
+      never mutated.  Since SimPy is single-threaded and run_wave_simulation()
+      creates one G_routing per simulation call, no locks are needed.
 
-    Design constraints (S09):
-    - Returns a NEW graph (G is never modified in-place); uses G.copy().
-    - inflation_factor ∈ [1.0, 5.0] per tech-stack.md hyperparameter grid.
-    - threshold = 0.5 default (binary: flagged / not flagged).
-    - Only edges with edge_type == "aisle" are inflated; "corridor" and
-      "corridor_entry" edges are unchanged.
+    Physical calibration note
+    -------------------------
+    ``inflation_factor`` has different semantics here than in the old
+    multiplicative formula.  For the additive formula, inflation_factor should
+    be calibrated as expected blocking delay in centimetres:
 
-    Aisle-label derivation for storage-location edges:
-      original_location.rsplit("-", 1)[0]   → aisle_label
-    An edge is inflated if BOTH its endpoints share the same aisle_label
-    AND that aisle's predicted probability ≥ threshold.
-    This is equivalent to checking edge_type == "aisle" AND the derived label.
+        expected_delay_cm ≈ blocking_probability × avg_wait_s × WALK_SPEED_CM_S
+                          = blocking_probability × 6.0 s × 120 cm/s
+                          = blocking_probability × 720 cm
+
+    Setting inflation_factor ≈ 480 with congestion_penalty_weight = 1.5 gives
+    blocking_probability × 720 cm — a physically meaningful signal.
+    If inflation_factor = 5.0 is kept from the old config, the penalty is only
+    ~7.5 cm for a fully-congested aisle; increase it to ≥ 200 for effective
+    rerouting.  Tune via the edge_inflation_factor field in ReplicationConfig.
 
     Parameters
     ----------
-    G                : nx.Graph — original warehouse layout graph (not modified)
-    aisle_block_probs: dict mapping aisle_label → blocking probability in [0,1]
-    inflation_factor : float — weight multiplier; valid range [1.0, 5.0]
-    threshold        : float — minimum probability to flag an aisle
+    G                        : nx.Graph — base warehouse graph (never modified)
+    aisle_block_probs        : dict[aisle_label, float] — GBT blocking probs ∈ [0, 1]
+    congestion_penalty_weight: float — condition gate and weight scalar.
+                               0.0 → no inflation (sequential baseline).
+                               > 0.0 → active congestion-aware routing (DTWO joint).
+    inflation_factor         : float — cm-scale multiplier; calibrate to represent
+                               expected blocking delay (see note above).
 
     Returns
     -------
-    nx.Graph — deep copy of G with inflated edge weights for flagged aisles.
-               The original G is unchanged.
+    nx.Graph — copy of G with inflated aisle-edge weights.  G is unchanged.
     """
     import networkx as nx
+    import logging as _logging
 
-    # Build the set of flagged aisle labels up-front for O(1) lookup
-    flagged_aisles: set[str] = {
-        aisle for aisle, prob in aisle_block_probs.items()
-        if prob >= threshold
-    }
+    _log = _logging.getLogger("dtwo.agents.routing")
+
+    # Fast path — sequential condition or no predictor output: no inflation
+    if congestion_penalty_weight == 0.0 or not aisle_block_probs:
+        return G.copy()
 
     # Work on a copy — never mutate the shared original graph
     G_inflated: "nx.Graph" = G.copy()
 
+    n_inflated = 0
+    total_penalty_cm = 0.0
+
     for u, v, edge_data in G_inflated.edges(data=True):
-        # Only inflate "aisle" typed edges
+        # Only penalise aisle segments; leave corridor / corridor_entry unchanged
         if edge_data.get("edge_type") != "aisle":
             continue
 
-        # Derive aisle_label from either endpoint (both share the same label
-        # for aisle edges by the warehouse_graph.py construction convention)
-        aisle_label = str(u).rsplit("-", 1)[0]
+        # Derive aisle_label from the source node (both endpoints of an aisle
+        # edge share the same label by warehouse_graph.py construction convention)
+        aisle_label: str = str(u).rsplit("-", 1)[0]
+        prob: float = aisle_block_probs.get(aisle_label, 0.0)
 
-        if aisle_label in flagged_aisles:
-            current_weight = edge_data.get("weight", 1.0)
-            G_inflated[u][v]["weight"] = current_weight * inflation_factor
+        if prob <= 0.0:
+            continue
+
+        base_weight: float = float(edge_data.get("weight", 1.0))
+        penalty: float = prob * congestion_penalty_weight * inflation_factor
+
+        # new_weight = base_distance + (blocking_probability
+        #              * congestion_penalty_weight * inflation_factor)
+        G_inflated[u][v]["weight"] = base_weight + penalty
+        n_inflated += 1
+        total_penalty_cm += penalty
+
+    _log.debug(
+        f"inflate_graph_weights: {n_inflated} aisle edges inflated | "
+        f"penalty_weight={congestion_penalty_weight} | "
+        f"inflation_factor={inflation_factor} | "
+        f"mean_penalty={total_penalty_cm / max(n_inflated, 1):.2f} cm"
+    )
 
     return G_inflated

@@ -89,12 +89,35 @@ class CongestionPredictor:
     def __init__(self, model_path: Path | None = None) -> None:
         self._model: GradientBoostingClassifier | None = None
         self._feature_names: list[str] = list(EXPECTED_FEATURES)
+        # decision_threshold: probability cut-off for hard 0/1 classification.
+        # Default 0.5 (sklearn standard); overwritten by threshold optimisation
+        # in train_predictor.py and persisted inside the .pkl dictionary payload.
+        self.decision_threshold: float = 0.5
 
         if model_path is not None:
             model_path = Path(model_path)
             if model_path.exists():
-                self._model = joblib.load(model_path)
-                logger.info(f"Model loaded from {model_path}")
+                payload = joblib.load(model_path)
+                if isinstance(payload, dict):
+                    # New format (S11+): {"model", "feature_names", "decision_threshold"}
+                    self._model             = payload["model"]
+                    self._feature_names     = payload.get(
+                        "feature_names", list(EXPECTED_FEATURES)
+                    )
+                    self.decision_threshold = float(
+                        payload.get("decision_threshold", 0.5)
+                    )
+                    logger.info(
+                        f"Model loaded from {model_path} "
+                        f"[dict payload, threshold={self.decision_threshold:.4f}]"
+                    )
+                else:
+                    # Backward compatibility: old .pkl is a bare GBT estimator
+                    self._model = payload
+                    logger.info(
+                        f"Model loaded from {model_path} "
+                        "(legacy format — decision_threshold defaults to 0.5)"
+                    )
             else:
                 logger.warning(
                     f"model_path={model_path} does not exist — "
@@ -217,8 +240,13 @@ class CongestionPredictor:
         X_val = self._validate_features(X)
         y_true = np.array(y, dtype=int)
 
-        y_pred = self._model.predict(X_val.values)           # type: ignore[union-attr]
-        y_proba = self._model.predict_proba(X_val.values)[:, 1]  # type: ignore[union-attr]
+        y_proba: np.ndarray = self._model.predict_proba(     # type: ignore[union-attr]
+            X_val.values
+        )[:, 1]
+        # Apply custom threshold instead of sklearn's hardcoded 0.5 so that
+        # evaluate() reports metrics consistent with how predict() behaves at
+        # deployment time after threshold optimisation.
+        y_pred: np.ndarray = (y_proba >= self.decision_threshold).astype(int)
 
         # ── Inference latency: 1,000 single-row predict_proba calls ──────────
         sample_row = X_val.iloc[[0]].values
@@ -266,6 +294,28 @@ class CongestionPredictor:
             dtype=float,
         )
         return float(self._model.predict_proba(row)[0, 1])   # type: ignore[union-attr]
+
+    def predict(self, aisle_features: dict[str, Any]) -> int:
+        """
+        Single-row hard classification using the custom decision threshold.
+
+        Applies self.decision_threshold to the output of predict_proba(),
+        returning a definitive 0 (not blocked) or 1 (blocked).  Unlike
+        sklearn's .predict(), this respects the F1-optimal threshold set
+        during training rather than the default 0.5 cut-off.
+
+        Parameters
+        ----------
+        aisle_features : dict
+            Must contain exactly the keys listed in EXPECTED_FEATURES (7 keys).
+
+        Returns
+        -------
+        int — 1 if blocking probability ≥ decision_threshold, else 0
+
+        Latency target: < 0.2 ms (single predict_proba call + threshold check)
+        """
+        return int(self.predict_proba(aisle_features) >= self.decision_threshold)
 
     def explain(
         self,
@@ -335,8 +385,20 @@ class CongestionPredictor:
         self._require_model()
         model_path = Path(model_path)
         model_path.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(self._model, model_path)
-        logger.info(f"Model saved to {model_path}")
+        # Package model + feature names + threshold into a single dict payload
+        # so that the decision_threshold survives serialisation and is restored
+        # automatically in __init__ when the .pkl is reloaded at inference time.
+        payload: dict[str, Any] = {
+            "model":              self._model,
+            "feature_names":      self._feature_names,
+            "decision_threshold": self.decision_threshold,
+        }
+        joblib.dump(payload, model_path)
+        logger.info(
+            f"Model saved to {model_path} "
+            f"(threshold={self.decision_threshold:.4f}, "
+            f"features={self._feature_names})"
+        )
 
     # ── Private helpers ───────────────────────────────────────────────────────
 

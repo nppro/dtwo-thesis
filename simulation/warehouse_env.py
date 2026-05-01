@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 import statistics
 from typing import TYPE_CHECKING
 
@@ -55,7 +56,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("dtwo.simulation.env")
 
-BASE_PICK_TIME_S = 6.0    # seconds per item pick action
+BASE_PICK_TIME_S  = 6.0   # mean seconds per item pick action
+PICK_TIME_STD_S   = 1.5   # std dev — CV ≈ 25%, consistent with warehouse ops literature
+PICK_TIME_MIN_S   = 1.0   # hard floor: no pick faster than 1 s
+PICK_TIME_MAX_S   = 30.0  # hard ceiling: pathological outlier guard
 
 
 def compute_wave_balance_score(finish_times: list[float]) -> float:
@@ -83,9 +87,10 @@ def run_wave_simulation(
     pick_location_map: dict[int, str],      # wa_id → original_location
     aisle_segment_map: dict[str, int],      # aisle_label → aisle_segment_id
     operator_id_map: dict[int, int],        # wa_id → operator_id
-    routing_strategy: str = "s_shape",                        # NEW S09: "s_shape" | "largest_gap" | "congestion_aware"
-    aisle_block_probs: "dict[str, float] | None" = None,      # NEW S09: required for "congestion_aware"
-    edge_inflation_factor: float = 3.0,                       # NEW S09: inflation factor ∈ [1.0, 5.0]
+    routing_strategy: str = "s_shape",                        # "s_shape" | "largest_gap" | "congestion_aware"
+    aisle_block_probs: "dict[str, float] | None" = None,      # required for "congestion_aware"
+    congestion_penalty_weight: float = 0.0,                   # S11 fix: penalty scalar (0.0 = sequential, >0 = DTWO joint)
+    edge_inflation_factor: float = 5.0,                       # cm-scale multiplier for additive penalty formula
 ) -> dict[str, float]:
     """
     Simulate one picking wave using SimPy.
@@ -95,15 +100,22 @@ def run_wave_simulation(
     routing_strategy : str
         "s_shape"          — S-shape heuristic (default; unchanged behaviour)
         "largest_gap"      — Largest-gap heuristic (avoids traversing empty gap)
-        "congestion_aware" — Inflate edge weights for high-probability aisles
+        "congestion_aware" — Inflate edge weights via additive penalty formula
                              before Dijkstra routing; uses aisle_block_probs.
     aisle_block_probs : dict[str, float] | None
         Required for routing_strategy="congestion_aware".
-        Maps aisle_label → GBT blocking probability.  Derived from the
-        aisle_features snapshot via predictor.predict_proba() per aisle.
+        Maps aisle_label → GBT blocking probability in [0, 1].
+        Derived from predictor.predict_proba(aisle_features) per aisle.
+    congestion_penalty_weight : float
+        Condition gate for the routing layer (S11 fix).
+        0.0 → sequential baseline (no edge inflation regardless of routing_strategy).
+        >0.0 → DTWO joint (e.g., 1.5); scales the additive penalty term:
+            new_weight = base_dist + prob × congestion_penalty_weight × inflation_factor
+        Passed directly to inflate_graph_weights().
     edge_inflation_factor : float
-        Multiplier applied to flagged aisle edges (default 3.0).
-        Valid range: [1.0, 5.0] per tech-stack.md hyperparameter grid.
+        cm-scale multiplier in the additive penalty formula (default 5.0).
+        Calibrate to represent expected blocking delay in centimetres.
+        See inflate_graph_weights() docstring for physical calibration guidance.
 
     Returns dict of computed metrics (7 keys):
         fulfillment_time_s       : total wave duration in seconds
@@ -123,21 +135,33 @@ def run_wave_simulation(
     """
     env = simpy.Environment()
 
-    # ── S09: Prepare the routing graph ────────────────────
-    # For "congestion_aware", inflate edge weights once before all picker
-    # processes start.  All other strategies use G unchanged.
+    # ── S11: Prepare the routing graph (additive penalty formula) ────────────
+    # inflate_graph_weights() is called for "congestion_aware" routing when
+    # congestion_penalty_weight > 0.0 AND aisle_block_probs is populated.
+    #
+    # Condition separation is enforced via congestion_penalty_weight:
+    #   sequential  → congestion_penalty_weight=0.0 → inflate_graph_weights()
+    #                 returns a plain G.copy() immediately (fast path)
+    #   dtwo_joint  → congestion_penalty_weight=1.5 → full additive inflation
+    #
+    # Graph safety: inflate_graph_weights() always returns G.copy(), so the
+    # shared base graph G is never mutated across replications or picker procs.
     if routing_strategy == "congestion_aware" and aisle_block_probs is not None:
         G_routing = inflate_graph_weights(
             G,
             aisle_block_probs,
+            congestion_penalty_weight=congestion_penalty_weight,
             inflation_factor=edge_inflation_factor,
         )
+        n_nonzero = sum(1 for p in aisle_block_probs.values() if p > 0.0)
         logger.debug(
-            f"Congestion-aware routing: inflated graph for wave {wave_id} "
-            f"(factor={edge_inflation_factor}, "
-            f"flagged={sum(1 for p in aisle_block_probs.values() if p >= 0.5)} aisles)"
+            f"Congestion-aware routing: graph inflated for wave {wave_id} | "
+            f"penalty_weight={congestion_penalty_weight} | "
+            f"inflation_factor={edge_inflation_factor} | "
+            f"{n_nonzero}/{len(aisle_block_probs)} aisles have prob > 0"
         )
     else:
+        # Sequential / s_shape / largest_gap: use unmodified base graph
         G_routing = G
 
     # ── Build aisle resources ──────────────────────────────
@@ -217,21 +241,45 @@ def run_wave_simulation(
 
             travel_cm = travel_secs * WALK_SPEED_CM_S
 
-            # ── Snapshot aisle occupancy before travel begins ────
-            # Captured at the moment the picker departs for this location —
-            # NOT at arrival.  This mirrors the production/demo use case where
-            # the GBT predictor receives sensor readings at batching/dispatch
-            # time (30–120 s before the picker reaches the aisle), breaking
-            # the capacity=1 tautology (occupancy_at_arrival = int(was_blocked)).
-            # users + queue = total pickers in or waiting for this aisle right now.
-            pre_travel_occupancy: int = (
+            # ── Stage 1: Pre-entry feature snapshot at DEPARTURE time ────────────
+            # Captured at T=env.now — the moment this picker dispatches toward
+            # this aisle, BEFORE travel begins.
+            #
+            # Design rationale (anti-leakage):
+            #   The S11 resource-before-travel ordering created target leakage:
+            #   with capacity=1, measuring occupancy at T=0 then requesting the
+            #   resource in the SAME SimPy tick made was_blocked fully
+            #   deterministic from occupancy (occupancy ≥ 1 ↔ blocked=True),
+            #   yielding SHAP(occupancy)=5.707 and F1=1.000.
+            #
+            #   The correct design introduces a temporal gap:
+            #     snapshot  →  transit (30–150 s)  →  request  →  label
+            #   During transit, other pickers independently enter and leave the
+            #   target aisle.  The state at arrival is CORRELATED with but NOT
+            #   DETERMINISTIC of occupancy_before_entry, forcing the GBT to learn
+            #   a genuine probabilistic mapping across all 7 features.
+            #
+            # `occupancy_before_entry` = len(users) + len(queue) measured BEFORE
+            # this picker calls request() — self-counting is structurally
+            # impossible here.  This matches the production deployment contract:
+            # the GBT predictor reads RFID/dashboard state at dispatch time,
+            # ~30–150 s before the picker physically enters the aisle.
+            pre_entry_timestamp: float = float(env.now)
+            occupancy_before_entry: int = (
                 len(aisle_res.users) + len(aisle_res.queue)
                 if aisle_res is not None else 0
             )
 
+            # ── Stage 2: Transit (aisle state evolves freely) ────────────────────
+            # No resource held during travel.  Concurrent pickers enter and
+            # leave the target aisle independently over these travel_secs.
+            # The aisle state at arrival is NOT determined by occupancy_before_entry.
             yield env.timeout(travel_secs)
 
-            # ── Enter aisle (blocking check) ──────────────────
+            # ── Stage 3: Aisle entry — attempt resource acquisition ───────────────
+            # was_blocked is resolved HERE (at arrival), not at dispatch time.
+            # The temporal gap between snapshot (Stage 1) and label (Stage 3) is
+            # the gap that eliminates target leakage.
             was_blocked = False
             block_start = env.now
 
@@ -240,34 +288,48 @@ def run_wave_simulation(
                 result = yield req | env.timeout(0)
 
                 if req not in result:
-                    # Aisle occupied — must wait for resource
+                    # Aisle still occupied on arrival — wait at corridor entrance
                     was_blocked = True
                     yield req
 
-                blocked_duration = env.now - block_start
+                blocked_duration: float = env.now - block_start
 
-                # Log congestion event
+                # ── Stage 4: Delayed log commit ───────────────────────────────────
+                # The complete CongestionLog record is assembled only now:
+                #   • Features (timestamp, occupancy): captured at dispatch (Stage 1)
+                #   • Label (was_blocked):             resolved at arrival (Stage 3)
+                # This is the correct non-leaky training signal for the GBT:
+                #   X = warehouse state at dispatch → y = blocking outcome at arrival
                 if seg_id is not None:
-                    # occupancy = pre-travel snapshot (users + queue at dispatch time).
-                    # Recorded BEFORE travel so it is not tautological with was_blocked:
-                    # the aisle state can change during the picker's transit (30–120 s).
-                    # This matches production where the GBT reads from RFID/dashboard
-                    # at wave-release time, not at the exact moment of aisle entry.
                     congestion_logs_to_insert.append({
                         "simulation_run_id":    simulation_run_id,
                         "aisle_segment_id":     seg_id,
-                        "timestamp_sim":        float(env.now),
-                        "occupancy":            pre_travel_occupancy,
-                        "blocking_probability": None,   # GBT output — added in S06
-                        "was_blocked":          was_blocked,
+                        "timestamp_sim":        pre_entry_timestamp,     # dispatch time
+                        "occupancy":            occupancy_before_entry,  # pre-entry count
+                        "blocking_probability": None,
+                        "was_blocked":          was_blocked,             # arrival outcome
                     })
 
-                # ── Perform pick ─────────────────────────────────
-                yield env.timeout(BASE_PICK_TIME_S)
+                # Perform pick while holding the aisle resource.
+                # Pick time is drawn from a truncated Gaussian each call so
+                # that different replication seeds (set by the caller via
+                # random.seed(seed) in replication_runner.py) produce
+                # genuinely different simulation trajectories — enabling
+                # meaningful std estimates and valid Wilcoxon testing across
+                # 50 replications.  Mean = BASE_PICK_TIME_S, CV ≈ 25%.
+                pick_time_s = min(
+                    PICK_TIME_MAX_S,
+                    max(PICK_TIME_MIN_S, random.gauss(BASE_PICK_TIME_S, PICK_TIME_STD_S)),
+                )
+                yield env.timeout(pick_time_s)
                 aisle_res.release(req)
             else:
-                # Aisle not in segment map (corridor or unmapped) — no blocking
-                yield env.timeout(BASE_PICK_TIME_S)
+                # Aisle not in segment map (corridor / unmapped) — free passage
+                pick_time_s = min(
+                    PICK_TIME_MAX_S,
+                    max(PICK_TIME_MIN_S, random.gauss(BASE_PICK_TIME_S, PICK_TIME_STD_S)),
+                )
+                yield env.timeout(pick_time_s)
 
             # Record PickEvent (no wall-clock timestamps in pure SimPy)
             pick_events_to_insert.append({
