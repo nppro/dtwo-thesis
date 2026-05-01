@@ -452,7 +452,7 @@ def main(n_waves: int = 50, n_reps: int = 50) -> None:
                 routing_algo=routing_algo,
                 wave_release_strategy="simultaneous",   # all pickers launch at T=0
                 congestion_penalty_weight=penalty_weight,
-                edge_inflation_factor=480.0,            # S11: calibrated to BASE_PICK_TIME_S × WALK_SPEED_CM_S / congestion_penalty_weight
+                estimated_wait_time_s=3.0,              # S12: expected blocking delay ≈ BASE_PICK_TIME_S / 2
                 dataset="footwear",
                 n_replications=n_reps,
                 random_seed_base=1000,

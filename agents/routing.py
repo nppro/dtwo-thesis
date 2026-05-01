@@ -1,11 +1,13 @@
 """
-DTWO Picker Routing — S-shape Baseline + Largest-Gap + Congestion-Aware (S09)
+DTWO Picker Routing — S-shape Baseline + Largest-Gap + Congestion-Aware (S12)
 ===============================================================================
-Three picker routing strategies:
+Five public symbols:
 
-  s_shape_route        — S-shape heuristic baseline (unchanged from S07)
-  largest_gap_route    — Largest-gap heuristic: skip the widest gap per aisle
-  inflate_graph_weights— Congestion-aware edge inflation for GBT-flagged aisles
+  s_shape_route          — S-shape heuristic baseline (unchanged)
+  largest_gap_route      — Largest-gap heuristic: skip the widest gap per aisle
+  inflate_graph_weights  — Calibrated cost-benefit edge inflation (S12 refactor)
+  compute_live_block_probs — Live GBT prediction using current SimPy state (S12)
+  plan_route_to          — Split-graph routing: decide on inflated, measure on base (S12)
 
 Input:  list of PickLocation objects for one batch
 Output: ordered list of original_location strings (the pick route)
@@ -14,11 +16,15 @@ The route starts and ends at the depot (entry/exit point = nearest
 Left Corridor waypoint at y≈-29, i.e. LC-01 at approximately (66, -29)).
 Depot handling (travel to/from) is managed by the SimPy picker process.
 
-Design constraints (S09):
+Design constraints (S12):
 - s_shape_route, PickLocation, DEPOT must not be modified.
 - inflate_graph_weights must not modify G in-place; uses G.copy().
 - inflate_graph_weights only inflates edges with edge_type="aisle";
   "corridor" and "corridor_entry" edges are unchanged.
+- compute_live_block_probs is called once per pick inside picker_process;
+  it updates only the three dynamic features (time, occupancy, active_radius).
+- plan_route_to routes on G_routing, measures distance on G_base — these
+  two graphs MUST NOT be the same object when congestion-aware routing is active.
 """
 from __future__ import annotations
 
@@ -27,6 +33,8 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import networkx as nx
+    import simpy
+    from agents.predictor import CongestionPredictor
 
 DEPOT = "LC-01"   # entry/exit point — leftmost corridor, bottom of warehouse
 
@@ -168,93 +176,87 @@ def largest_gap_route(
     return route
 
 
-# ── Congestion-aware edge-weight inflation (S11 refactor) ─────────────────────
+# ── Congestion-aware edge-weight inflation (S12 refactor) ─────────────────────
+
+_WALK_SPEED_CM_S: float = 120.0   # must match simulation/warehouse_graph.py constant
+
 
 def inflate_graph_weights(
     G: "nx.Graph",
     aisle_block_probs: dict[str, float],
-    congestion_penalty_weight: float = 0.0,
-    inflation_factor: float = 5.0,
+    estimated_wait_time_s: float = 3.0,
+    walk_speed_cm_s: float = _WALK_SPEED_CM_S,
 ) -> "nx.Graph":
     """
-    Return a copy of G with additive congestion penalties applied to aisle edges.
+    Return a copy of G with physically calibrated congestion penalties on aisle edges.
 
     Formula (applied per aisle edge)
     ---------------------------------
-        new_weight = base_distance
-                     + (blocking_probability * congestion_penalty_weight
-                        * inflation_factor)
+        new_weight = base_distance_cm
+                     + blocking_probability
+                       × estimated_wait_time_s
+                       × walk_speed_cm_s
+
+    Physical calibration
+    --------------------
+    The penalty equals the physical distance a picker would walk during the
+    expected blocking delay, converting wait time into an equivalent cm cost.
+    A detour is only preferred when its extra route distance is LESS than this
+    equivalent distance — ensuring re-routing is strictly cost-effective.
+
+    Example (defaults: estimated_wait_time_s=3.0, walk_speed_cm_s=120.0):
+        p=0.80 aisle → penalty = 0.80 × 3.0 × 120 =  288 cm
+        p=0.40 aisle → penalty = 0.40 × 3.0 × 120 =  144 cm
+        p=1.00 aisle → penalty = 1.00 × 3.0 × 120 =  360 cm (max)
+
+    Physical rationale for estimated_wait_time_s = 3.0
+    ---------------------------------------------------
+    If the target aisle is occupied, the picker waits for the remaining pick
+    time of the current occupant.  Assuming arrival at a random point during
+    the occupant's pick, the expected residual wait is BASE_PICK_TIME_S / 2
+    ≈ 6.0 / 2 = 3.0 s.  Increase this hyperparameter when empirical blocking
+    durations are observed to be longer.
 
     Design
     ------
-    - CONTINUOUS penalty: every aisle edge receives a penalty proportional to
-      its GBT-predicted blocking probability.  No binary threshold — even a
-      low-probability aisle incurs a small cost, steering Dijkstra toward less
-      contested routes gradually rather than via a hard cut-off.
-    - ADDITIVE: the penalty is added to the base distance in centimetres so
-      that corridor detours (which add real physical distance) compete fairly
-      with predicted aisle delay.
-    - Condition gating: ``congestion_penalty_weight = 0.0`` bypasses inflation
-      entirely (fast-path: returns a plain copy).  The sequential condition
-      passes 0.0; the DTWO joint condition passes 1.5.  This guarantees strict
-      condition separation at the routing layer without any if-branch in the
-      caller.
-    - SimPy safety: always operates on G.copy() so the shared base graph is
-      never mutated.  Since SimPy is single-threaded and run_wave_simulation()
-      creates one G_routing per simulation call, no locks are needed.
-
-    Physical calibration note
-    -------------------------
-    ``inflation_factor`` has different semantics here than in the old
-    multiplicative formula.  For the additive formula, inflation_factor should
-    be calibrated as expected blocking delay in centimetres:
-
-        expected_delay_cm ≈ blocking_probability × avg_wait_s × WALK_SPEED_CM_S
-                          = blocking_probability × 6.0 s × 120 cm/s
-                          = blocking_probability × 720 cm
-
-    Setting inflation_factor ≈ 480 with congestion_penalty_weight = 1.5 gives
-    blocking_probability × 720 cm — a physically meaningful signal.
-    If inflation_factor = 5.0 is kept from the old config, the penalty is only
-    ~7.5 cm for a fully-congested aisle; increase it to ≥ 200 for effective
-    rerouting.  Tune via the edge_inflation_factor field in ReplicationConfig.
+    - CONTINUOUS: every aisle edge receives a penalty proportional to its
+      GBT blocking probability — no binary threshold.
+    - ADDITIVE: penalty adds to base physical distance so corridor detours
+      compete on equal footing with predicted aisle delay.
+    - SimPy safety: always operates on G.copy() — the shared base graph G is
+      never mutated.  Called per-pick inside picker_process; no locks needed
+      (SimPy is single-threaded).
+    - Condition separation: for the sequential condition the caller passes G
+      directly (no inflation call) rather than relying on a gate flag.
 
     Parameters
     ----------
-    G                        : nx.Graph — base warehouse graph (never modified)
-    aisle_block_probs        : dict[aisle_label, float] — GBT blocking probs ∈ [0, 1]
-    congestion_penalty_weight: float — condition gate and weight scalar.
-                               0.0 → no inflation (sequential baseline).
-                               > 0.0 → active congestion-aware routing (DTWO joint).
-    inflation_factor         : float — cm-scale multiplier; calibrate to represent
-                               expected blocking delay (see note above).
+    G                     : nx.Graph — base warehouse graph (never modified)
+    aisle_block_probs     : dict[aisle_label, float] — GBT blocking probs ∈ [0, 1]
+    estimated_wait_time_s : float — expected blocking delay in seconds (tunable).
+                            Physical default: BASE_PICK_TIME_S / 2 = 3.0 s.
+    walk_speed_cm_s       : float — picker walking speed in cm/s (default: 120.0).
 
     Returns
     -------
     nx.Graph — copy of G with inflated aisle-edge weights.  G is unchanged.
     """
-    import networkx as nx
     import logging as _logging
 
     _log = _logging.getLogger("dtwo.agents.routing")
 
-    # Fast path — sequential condition or no predictor output: no inflation
-    if congestion_penalty_weight == 0.0 or not aisle_block_probs:
+    if not aisle_block_probs:
         return G.copy()
 
-    # Work on a copy — never mutate the shared original graph
     G_inflated: "nx.Graph" = G.copy()
-
-    n_inflated = 0
-    total_penalty_cm = 0.0
+    n_inflated: int = 0
+    total_penalty_cm: float = 0.0
 
     for u, v, edge_data in G_inflated.edges(data=True):
         # Only penalise aisle segments; leave corridor / corridor_entry unchanged
         if edge_data.get("edge_type") != "aisle":
             continue
 
-        # Derive aisle_label from the source node (both endpoints of an aisle
-        # edge share the same label by warehouse_graph.py construction convention)
         aisle_label: str = str(u).rsplit("-", 1)[0]
         prob: float = aisle_block_probs.get(aisle_label, 0.0)
 
@@ -262,19 +264,168 @@ def inflate_graph_weights(
             continue
 
         base_weight: float = float(edge_data.get("weight", 1.0))
-        penalty: float = prob * congestion_penalty_weight * inflation_factor
-
-        # new_weight = base_distance + (blocking_probability
-        #              * congestion_penalty_weight * inflation_factor)
+        # Cost-benefit: take detour only when detour < expected waiting distance
+        penalty: float = prob * estimated_wait_time_s * walk_speed_cm_s
         G_inflated[u][v]["weight"] = base_weight + penalty
         n_inflated += 1
         total_penalty_cm += penalty
 
     _log.debug(
-        f"inflate_graph_weights: {n_inflated} aisle edges inflated | "
-        f"penalty_weight={congestion_penalty_weight} | "
-        f"inflation_factor={inflation_factor} | "
-        f"mean_penalty={total_penalty_cm / max(n_inflated, 1):.2f} cm"
+        "inflate_graph_weights: %d aisle edges inflated | "
+        "estimated_wait_time_s=%.1f | walk_speed_cm_s=%.1f | "
+        "mean_penalty=%.2f cm",
+        n_inflated,
+        estimated_wait_time_s,
+        walk_speed_cm_s,
+        total_penalty_cm / max(n_inflated, 1),
     )
 
     return G_inflated
+
+
+# ── Live blocking-probability computation (S12) ───────────────────────────────
+
+def compute_live_block_probs(
+    current_time_s: float,
+    aisle_resources: "dict[str, simpy.Resource]",
+    static_feature_dicts: dict[str, dict[str, float]],
+    predictor: "CongestionPredictor",
+) -> dict[str, float]:
+    """
+    Compute per-aisle blocking probabilities at the current simulation moment.
+
+    Called inside the SimPy ``picker_process`` coroutine at each routing
+    decision point, using the live simulation clock (``env.now``) and the
+    current aisle-resource occupancy levels.
+
+    Three of the seven GBT features are refreshed with live values:
+
+    ========================  ==============================================
+    Feature                   Live value
+    ========================  ==============================================
+    time_since_release_s      current_time_s  (= float(env.now))
+    occupancy                 len(res.users) + len(res.queue) for this aisle
+    active_pickers_radius     Σ occupancies across all aisles (global proxy)
+    ========================  ==============================================
+
+    The remaining four static features (wave_size, sku_density,
+    cross_aisle_proximity, historical_blocking_rate) are unchanged from the
+    pre-computed snapshot.
+
+    Variance mechanism
+    ------------------
+    With ``random.seed`` set per-replication in ``replication_runner.py``,
+    stochastic pick times cause different aisle occupancy patterns at each
+    ``env.now`` across replications.  This naturally produces different
+    ``live_probs`` values → different routing decisions → non-zero variance
+    in travel distance across replications.
+
+    Parameters
+    ----------
+    current_time_s        : float
+        Simulation clock at the routing decision point (``float(env.now)``).
+    aisle_resources       : dict[aisle_label, simpy.Resource]
+        Live SimPy resources — one per aisle label, from ``run_wave_simulation``.
+    static_feature_dicts  : dict[aisle_label, dict[str, float]]
+        Pre-computed from ``AisleFeatures.to_dict()`` at wave start.
+        Must contain all seven EXPECTED_FEATURES keys.
+    predictor             : CongestionPredictor
+        Loaded GBT predictor exposing
+        ``predict_proba(aisle_features: dict[str, float]) -> float``.
+
+    Returns
+    -------
+    dict[aisle_label, float]
+        Blocking probability ∈ [0, 1] per aisle label.
+    """
+    # Global proxy for spatial crowding: sum of all aisle resource occupancies
+    total_active: int = sum(
+        len(res.users) + len(res.queue)
+        for res in aisle_resources.values()
+    )
+
+    result: dict[str, float] = {}
+    for aisle_label, base_feat in static_feature_dicts.items():
+        aisle_res = aisle_resources.get(aisle_label)
+        occ: int = (
+            len(aisle_res.users) + len(aisle_res.queue)
+            if aisle_res is not None
+            else 0
+        )
+
+        # Shallow copy — all values are float primitives, so this is safe
+        live_feat: dict[str, float] = dict(base_feat)
+        live_feat["time_since_release_s"]  = float(current_time_s)
+        live_feat["occupancy"]             = float(occ)
+        live_feat["active_pickers_radius"] = float(total_active)
+
+        result[aisle_label] = predictor.predict_proba(live_feat)
+
+    return result
+
+
+# ── Split-graph routing: route on inflated, measure on base (S12) ─────────────
+
+def plan_route_to(
+    G_base: "nx.Graph",
+    G_routing: "nx.Graph",
+    source: str,
+    target: str,
+) -> tuple[float, float]:
+    """
+    Compute travel cost using split-graph routing.
+
+    Finds the shortest path using **G_routing** (congestion-inflated so the
+    routing DECISION avoids hot aisles), then measures the ACTUAL physical
+    distance along that path on **G_base** (so that logged
+    ``travel_distance_cm`` is not contaminated by penalty inflation).
+
+    This separation eliminates the travel-distance explosion observed when
+    inflated-edge weights were used for both routing and measurement:
+    previously ``travel_cm = travel_secs_on_inflated_graph × WALK_SPEED``
+    logged phantom distances that included the congestion penalty.
+
+    Parameters
+    ----------
+    G_base    : nx.Graph
+        Base warehouse graph with physical edge weights in cm.
+    G_routing : nx.Graph
+        Congestion-inflated copy from ``inflate_graph_weights()``, or the
+        same object as G_base for s_shape / largest_gap strategies.
+    source    : str — source node label (current picker position)
+    target    : str — destination node label (next pick location)
+
+    Returns
+    -------
+    (actual_distance_cm, actual_travel_time_s)
+        actual_distance_cm   : physical path length on G_base — logged metric.
+        actual_travel_time_s : actual_distance_cm / _WALK_SPEED_CM_S — SimPy
+                               timeout duration.
+
+    Falls back to a Euclidean straight-line estimate on G_base node coordinates
+    if no graph path exists between source and target.
+    """
+    import math
+    import networkx as nx
+
+    try:
+        path: list[str] = nx.shortest_path(
+            G_routing, source, target, weight="weight"
+        )
+    except (nx.NetworkXNoPath, nx.NodeNotFound):
+        src_data = G_base.nodes.get(source, {})
+        tgt_data = G_base.nodes.get(target, {})
+        dist_cm: float = 0.0
+        if src_data and tgt_data:
+            dist_cm = math.sqrt(
+                (tgt_data.get("x", 0.0) - src_data.get("x", 0.0)) ** 2
+                + (tgt_data.get("y", 0.0) - src_data.get("y", 0.0)) ** 2
+            )
+        return dist_cm, dist_cm / _WALK_SPEED_CM_S
+
+    # Measure actual physical distance on the BASE graph (no inflation)
+    actual_dist_cm: float = sum(
+        G_base[u][v].get("weight", 0.0)
+        for u, v in zip(path[:-1], path[1:])
+    )
+    return actual_dist_cm, actual_dist_cm / _WALK_SPEED_CM_S

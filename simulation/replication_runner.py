@@ -107,9 +107,9 @@ class ReplicationConfig:
     batching_algo:             str       # "fcfs" | "static_penalty" | "posthoc_penalty" | "ml_predictive"
     routing_algo:              str       # "s_shape" | "largest_gap" | "congestion_aware"
     wave_release_strategy:     str
-    congestion_penalty_weight: float
+    congestion_penalty_weight: float     # used by batching objective; NOT by routing (S12)
     dataset:                   str
-    edge_inflation_factor:     float = 3.0   # S09: inflation factor for congestion_aware routing ∈ [1.0, 5.0]
+    estimated_wait_time_s:     float = 3.0   # S12: tunable blocking-delay hyperparameter (seconds)
     n_replications:            int   = 50
     random_seed_base:          int   = 1000
 
@@ -311,24 +311,23 @@ def run_replications(
             )
             batches = form_fcfs_batches(proxy_was)
 
-        # ── S09: Compute aisle_block_probs for congestion_aware routing ───────
-        # Derived from predictor.predict_proba(af.to_dict()) for each aisle.
-        # Uses the same wave-level AisleFeatures snapshot as batching, but
-        # passed separately as dict[str, float] to run_wave_simulation().
-        aisle_block_probs: "dict[str, float] | None" = None
-        if config.routing_algo == "congestion_aware" and predictor is not None:
-            aisle_block_probs = {
-                aisle: predictor.predict_proba(af.to_dict())
-                for aisle, af in wave_aisle_features.items()
+        # ── S12: Build static_feature_dicts for dynamic re-routing ───────────
+        # For "congestion_aware" routing, pre-compute the AisleFeatures.to_dict()
+        # snapshots once per wave.  The three dynamic fields (time_since_release_s,
+        # occupancy, active_pickers_radius) are overwritten inside picker_process
+        # at every routing decision point using the live simulation state.
+        # This replaces the S11 single static aisle_block_probs computation.
+        static_feature_dicts: "dict[str, dict[str, float]] | None" = None
+        if config.routing_algo == "congestion_aware" and wave_aisle_features:
+            static_feature_dicts = {
+                aisle_label: af.to_dict()
+                for aisle_label, af in wave_aisle_features.items()
             }
 
         # ── Run simulation ────────────────────────────────────
-        # S11 fix: congestion_penalty_weight is now forwarded to run_wave_simulation()
-        # so that inflate_graph_weights() can apply the correct additive penalty.
-        # Sequential condition passes congestion_penalty_weight=0.5 for batching
-        # but routing_algo="s_shape" so G_routing=G (no inflation regardless).
-        # DTWO joint passes congestion_penalty_weight=1.5 with routing_algo=
-        # "congestion_aware" → full additive edge inflation active.
+        # S12: predictor and static_feature_dicts replace the old
+        # aisle_block_probs / congestion_penalty_weight / edge_inflation_factor
+        # parameters.  Dynamic routing is dispatched inside picker_process.
         metrics = run_wave_simulation(
             wave_id=wave_id,
             simulation_run_id=sim_run.id,
@@ -339,9 +338,9 @@ def run_replications(
             aisle_segment_map=aisle_segment_map,
             operator_id_map=wave_op_map,
             routing_strategy=config.routing_algo,
-            aisle_block_probs=aisle_block_probs,
-            congestion_penalty_weight=config.congestion_penalty_weight,  # S11 fix
-            edge_inflation_factor=config.edge_inflation_factor,
+            estimated_wait_time_s=config.estimated_wait_time_s,
+            predictor=predictor if config.routing_algo == "congestion_aware" else None,
+            static_feature_dicts=static_feature_dicts,
         )
 
         # ── Persist SimulationMetric rows (6 primary metrics) ─
