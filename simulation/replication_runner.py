@@ -132,6 +132,7 @@ def run_replications(
     predictor_path: "Path | None" = None,                              # S09 NEW: path to gbt_predictor.pkl
     aisle_features_map: "dict[int, dict[str, object]] | None" = None, # S09 NEW: wave_id → aisle_label → AisleFeatures
     location_aisle_map: "dict[str, str] | None" = None,               # S09 NEW: original_location → aisle_label
+    aisle_geometry: "dict[str, tuple[float, float]] | None" = None,   # S12: aisle_label → (x_mid_cm, aisle_width_cm)
 ) -> list[dict]:
     """
     Run n_replications simulations of the given condition.
@@ -353,6 +354,7 @@ def run_replications(
             estimated_wait_time_s=config.estimated_wait_time_s,
             predictor=predictor if config.routing_algo == "congestion_aware" else None,
             static_feature_dicts=static_feature_dicts,
+            aisle_geometry=aisle_geometry,
         )
 
         # ── Persist SimulationMetric rows (6 primary metrics) ─

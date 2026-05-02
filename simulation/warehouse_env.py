@@ -101,6 +101,7 @@ def run_wave_simulation(
     estimated_wait_time_s: float = 3.0,              # expected blocking delay (tunable hyperparameter)
     predictor: "CongestionPredictor | None" = None,  # GBT predictor for live probability estimates
     static_feature_dicts: "dict[str, dict[str, float]] | None" = None,  # AisleFeatures.to_dict() per aisle
+    aisle_geometry: "dict[str, tuple[float, float]] | None" = None,      # aisle_label → (x_mid_cm, aisle_width_cm)
 ) -> dict[str, float]:
     """
     Simulate one picking wave using SimPy.
@@ -239,6 +240,7 @@ def run_wave_simulation(
                     aisle_resources=aisle_resources,
                     static_feature_dicts=static_feature_dicts,
                     predictor=predictor,
+                    aisle_geometry=aisle_geometry,
                 )
                 G_routing = inflate_graph_weights(
                     G,
@@ -363,6 +365,7 @@ def run_wave_simulation(
                 aisle_resources=aisle_resources,
                 static_feature_dicts=static_feature_dicts,
                 predictor=predictor,
+                aisle_geometry=aisle_geometry,
             )
             G_routing_final = inflate_graph_weights(
                 G,

@@ -153,7 +153,7 @@ def _build_aisle_features_map(
     wave_ids: list[int],
     aisle_segment_map: dict[str, int],
     location_aisle_map: dict[str, str],
-) -> dict[int, dict]:
+) -> tuple[dict[int, dict], dict[str, tuple[float, float]]]:
     from agents.feature_engineering import LC_X, CC_X, RC_X
 
     # historical_blocking_rates from congestion_logs
@@ -203,16 +203,19 @@ def _build_aisle_features_map(
         for aisle in set(products_per_aisle) | set(locs_per_aisle)
     }
 
-    # cross_aisle_proximities
+    # cross_aisle_proximities and aisle_geometry (both built from aisle_segments)
     segments = session.query(AisleSegment).all()
-    cross_aisle_proximities: dict[str, float] = {
-        seg.label: min(
-            abs((seg.x_start_cm + seg.x_end_cm) / 2.0 - LC_X),
-            abs((seg.x_start_cm + seg.x_end_cm) / 2.0 - CC_X),
-            abs((seg.x_start_cm + seg.x_end_cm) / 2.0 - RC_X),
+    cross_aisle_proximities: dict[str, float] = {}
+    aisle_geometry: dict[str, tuple[float, float]] = {}
+    for seg in segments:
+        x_mid = (seg.x_start_cm + seg.x_end_cm) / 2.0
+        aisle_width = abs(seg.x_end_cm - seg.x_start_cm)
+        cross_aisle_proximities[seg.label] = min(
+            abs(x_mid - LC_X),
+            abs(x_mid - CC_X),
+            abs(x_mid - RC_X),
         )
-        for seg in segments
-    }
+        aisle_geometry[seg.label] = (x_mid, max(aisle_width, 1.0))
 
     # per-wave snapshots
     aisle_features_map: dict[int, dict] = {}
@@ -235,7 +238,7 @@ def _build_aisle_features_map(
     logger.info(
         f"AisleFeatures snapshots built for {len(aisle_features_map)} waves"
     )
-    return aisle_features_map
+    return aisle_features_map, aisle_geometry
 
 
 # ── Statistical helpers ────────────────────────────────────────────────────────
@@ -381,7 +384,7 @@ def main(n_waves: int = 50, n_reps: int = 50) -> None:
 
         # ── Step 4: Build AisleFeatures snapshots ────────────────────────────
         print("  Computing AisleFeatures snapshots …")
-        aisle_features_map = _build_aisle_features_map(
+        aisle_features_map, aisle_geometry = _build_aisle_features_map(
             session, wave_ids, aisle_segment_map, location_aisle_map
         )
 
@@ -474,6 +477,7 @@ def main(n_waves: int = 50, n_reps: int = 50) -> None:
                 predictor_path=MODEL_PATH,
                 aisle_features_map=aisle_features_map,
                 location_aisle_map=location_aisle_map,
+                aisle_geometry=aisle_geometry,
             )
 
             summary = aggregate_metrics(results)

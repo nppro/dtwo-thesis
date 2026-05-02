@@ -290,6 +290,7 @@ def compute_live_block_probs(
     aisle_resources: "dict[str, simpy.Resource]",
     static_feature_dicts: dict[str, dict[str, float]],
     predictor: "CongestionPredictor",
+    aisle_geometry: "dict[str, tuple[float, float]] | None" = None,
 ) -> dict[str, float]:
     """
     Compute per-aisle blocking probabilities at the current simulation moment.
@@ -305,7 +306,11 @@ def compute_live_block_probs(
     ========================  ==============================================
     time_since_release_s      current_time_s  (= float(env.now))
     occupancy                 len(res.users) + len(res.queue) for this aisle
-    active_pickers_radius     Σ occupancies across all aisles (global proxy)
+    active_pickers_radius     Σ occupancies of other aisles B where
+                              |x_mid_B − x_mid_A| < 2 × aisle_width_A
+                              (matches feature_engineering.py definition;
+                              falls back to global sum if aisle_geometry
+                              is not provided)
     ========================  ==============================================
 
     The remaining four static features (wave_size, sku_density,
@@ -332,32 +337,58 @@ def compute_live_block_probs(
     predictor             : CongestionPredictor
         Loaded GBT predictor exposing
         ``predict_proba(aisle_features: dict[str, float]) -> float``.
+    aisle_geometry        : dict[aisle_label, (x_mid, aisle_width)] | None
+        Per-aisle spatial geometry used to compute ``active_pickers_radius``
+        with the same spatial filter as ``feature_engineering.py``:
+        counts pickers in other aisles whose x-midpoint is within
+        2 × this aisle's width.  Built from aisle_segments.x_start_cm /
+        x_end_cm in the experiment scripts and threaded through
+        ``run_wave_simulation`` → ``compute_live_block_probs``.
+        When ``None``, falls back to the global occupancy sum (backward-
+        compatible but semantically mismatched with the training feature).
 
     Returns
     -------
     dict[aisle_label, float]
         Blocking probability ∈ [0, 1] per aisle label.
     """
-    # Global proxy for spatial crowding: sum of all aisle resource occupancies
-    total_active: int = sum(
-        len(res.users) + len(res.queue)
-        for res in aisle_resources.values()
-    )
+    # Build a single occupancy snapshot to avoid repeated len() calls
+    aisle_occupancy: dict[str, int] = {
+        label: len(res.users) + len(res.queue)
+        for label, res in aisle_resources.items()
+    }
 
     result: dict[str, float] = {}
     for aisle_label, base_feat in static_feature_dicts.items():
-        aisle_res = aisle_resources.get(aisle_label)
-        occ: int = (
-            len(aisle_res.users) + len(aisle_res.queue)
-            if aisle_res is not None
-            else 0
-        )
+        occ: int = aisle_occupancy.get(aisle_label, 0)
+
+        # active_pickers_radius: match the training-time definition from
+        # feature_engineering._compute_active_pickers_radius — count pickers
+        # in other aisles whose x-midpoint is within 2 × this aisle's width.
+        if aisle_geometry is not None and aisle_label in aisle_geometry:
+            x_mid_a, w_a = aisle_geometry[aisle_label]
+            radius_count: int = 0
+            for other_label, other_occ in aisle_occupancy.items():
+                if other_label == aisle_label or other_occ == 0:
+                    continue
+                other_geom = aisle_geometry.get(other_label)
+                if other_geom is None:
+                    continue
+                x_mid_b, _ = other_geom
+                if abs(x_mid_b - x_mid_a) < 2.0 * w_a:
+                    radius_count += other_occ
+            active_radius: int = radius_count
+        else:
+            # Fallback: global sum excluding self (backward-compatible)
+            active_radius = sum(
+                v for k, v in aisle_occupancy.items() if k != aisle_label
+            )
 
         # Shallow copy — all values are float primitives, so this is safe
         live_feat: dict[str, float] = dict(base_feat)
         live_feat["time_since_release_s"]  = float(current_time_s)
         live_feat["occupancy"]             = float(occ)
-        live_feat["active_pickers_radius"] = float(total_active)
+        live_feat["active_pickers_radius"] = float(active_radius)
 
         result[aisle_label] = predictor.predict_proba(live_feat)
 
