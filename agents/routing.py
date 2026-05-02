@@ -379,10 +379,10 @@ def compute_live_block_probs(
                     radius_count += other_occ
             active_radius: int = radius_count
         else:
-            # Fallback: global sum excluding self (backward-compatible)
-            active_radius = sum(
-                v for k, v in aisle_occupancy.items() if k != aisle_label
-            )
+            # Fallback: global sum of all aisles (backward-compatible with
+            # the original implementation; semantically mismatched with the
+            # training feature which excludes the target aisle via fill_diagonal)
+            active_radius = sum(aisle_occupancy.values())
 
         # Shallow copy — all values are float primitives, so this is safe
         live_feat: dict[str, float] = dict(base_feat)
