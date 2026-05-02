@@ -54,6 +54,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 from sqlalchemy import text
 
 from agents.batching import compute_aisle_features_snapshot
+from config import MODEL_PATH, OUTPUT_DIR
 from db.models import AisleSegment, StorageLocation, WaveAssignment
 from db.session import SyncSessionLocal
 from simulation.warehouse_graph import build_graph
@@ -67,17 +68,21 @@ logging.basicConfig(
 logger = logging.getLogger("dtwo.scripts.run_rq1_joint")
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-# NAV_CSV removed — nav_waypoints are now in DB after ingest (S12).
-MODEL_PATH = Path("data/models/gbt_predictor.pkl")
-OUTPUT_DIR = Path(__file__).resolve().parents[3] / "output" / "results"
+# MODEL_PATH and OUTPUT_DIR are now imported from config.py for consistency.
 OUTPUT_CSV = OUTPUT_DIR / "rq1_joint.csv"
 
 # ── RQ1 three conditions ───────────────────────────────────────────────────────
-# (condition_label, batching_algo, routing_algo, penalty_weight)
-RQ1_CONDITIONS: list[tuple[str, str, str, float]] = [
-    ("fcfs_baseline", "fcfs",          "s_shape",          0.0),
-    ("sequential",    "ml_predictive", "s_shape",          0.5),
-    ("dtwo_joint",    "ml_predictive", "congestion_aware", 0.5),
+# (condition_label, batching_algo, routing_algo, penalty_weight, balance_weight)
+# S11 fix: dtwo_joint penalty_weight raised 0.5 → 1.5 so the congestion
+# penalty term actively steers batches away from predicted hot aisles rather
+# than acting as a minor tie-breaker that the savings objective overrides.
+# S12 fix: dtwo_joint balance_weight=0.5 engages the workload-balance penalty.
+# balance_weight=0.0 for fcfs_baseline and sequential preserves their original
+# behaviour (FCFS and seed-based CW with no balance correction).
+RQ1_CONDITIONS: list[tuple[str, str, str, float, float]] = [
+    ("fcfs_baseline", "fcfs",          "s_shape",          0.0, 0.0),
+    ("sequential",    "ml_predictive", "s_shape",          0.5, 0.0),
+    ("dtwo_joint",    "ml_predictive", "congestion_aware", 1.5, 0.1),
 ]
 
 _SEP = "─" * 88
@@ -148,7 +153,7 @@ def _build_aisle_features_map(
     wave_ids: list[int],
     aisle_segment_map: dict[str, int],
     location_aisle_map: dict[str, str],
-) -> dict[int, dict]:
+) -> tuple[dict[int, dict], dict[str, tuple[float, float]]]:
     from agents.feature_engineering import LC_X, CC_X, RC_X
 
     # historical_blocking_rates from congestion_logs
@@ -198,16 +203,19 @@ def _build_aisle_features_map(
         for aisle in set(products_per_aisle) | set(locs_per_aisle)
     }
 
-    # cross_aisle_proximities
+    # cross_aisle_proximities and aisle_geometry (both built from aisle_segments)
     segments = session.query(AisleSegment).all()
-    cross_aisle_proximities: dict[str, float] = {
-        seg.label: min(
-            abs((seg.x_start_cm + seg.x_end_cm) / 2.0 - LC_X),
-            abs((seg.x_start_cm + seg.x_end_cm) / 2.0 - CC_X),
-            abs((seg.x_start_cm + seg.x_end_cm) / 2.0 - RC_X),
+    cross_aisle_proximities: dict[str, float] = {}
+    aisle_geometry: dict[str, tuple[float, float]] = {}
+    for seg in segments:
+        x_mid = (seg.x_start_cm + seg.x_end_cm) / 2.0
+        aisle_width = abs(seg.x_end_cm - seg.x_start_cm)
+        cross_aisle_proximities[seg.label] = min(
+            abs(x_mid - LC_X),
+            abs(x_mid - CC_X),
+            abs(x_mid - RC_X),
         )
-        for seg in segments
-    }
+        aisle_geometry[seg.label] = (x_mid, max(aisle_width, 1.0))
 
     # per-wave snapshots
     aisle_features_map: dict[int, dict] = {}
@@ -230,7 +238,7 @@ def _build_aisle_features_map(
     logger.info(
         f"AisleFeatures snapshots built for {len(aisle_features_map)} waves"
     )
-    return aisle_features_map
+    return aisle_features_map, aisle_geometry
 
 
 # ── Statistical helpers ────────────────────────────────────────────────────────
@@ -344,7 +352,7 @@ def _save_csv(all_condition_results: list[tuple[str, list[dict]]]) -> None:
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
-def main(n_waves: int = 10, n_reps: int = 50) -> None:
+def main(n_waves: int = 50, n_reps: int = 50) -> None:
     t_start = time.perf_counter()
 
     print()
@@ -376,7 +384,7 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
 
         # ── Step 4: Build AisleFeatures snapshots ────────────────────────────
         print("  Computing AisleFeatures snapshots …")
-        aisle_features_map = _build_aisle_features_map(
+        aisle_features_map, aisle_geometry = _build_aisle_features_map(
             session, wave_ids, aisle_segment_map, location_aisle_map
         )
 
@@ -388,16 +396,58 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
             )
         print(f"  GBT predictor at {MODEL_PATH} ✓")
 
+        # ── Step 5b: Merge all loaded waves into one super-wave (S11 fix) ─────
+        # ROOT CAUSE FIX: with waves run one-at-a-time each wave produced only
+        # 2–4 concurrent batches/pickers across 17 aisles — too sparse for any
+        # aisle collisions.  Merging all N waves into a single super-wave means
+        # all pickers (≥15–20) launch simultaneously at T=0, guaranteeing
+        # enough density to force aisle-level blocking events.
+        #
+        # TROLLEY_CAPACITY=27 → expected pickers ≈ total_WAs // 27 + 1
+        # 50 waves × ~100 WAs avg → ~185 concurrent pickers across 17 aisles
+        # → expected aisle queue depth ≈ 10–11 → congestion_index 10–20 %
+        #
+        # The super-wave uses wave_id = SUPER_WAVE_ID (-999) which is synthetic
+        # and does not require a row in picking_waves; SimulationRun has no
+        # wave_id FK so the DB insert is safe.
+        SUPER_WAVE_ID = -999
+        _merged_pick: dict[int, str] = {}
+        _merged_op:   dict[int, int] = {}
+        _merged_qty:  dict[int, int] = {}
+        for _wid in wave_ids:
+            _merged_pick.update(pick_location_map.get(_wid, {}))
+            _merged_op.update(operator_id_map.get(_wid, {}))
+            _merged_qty.update(quantity_map.get(_wid, {}))
+
+        # AisleFeatures snapshot: use the largest wave's snapshot as a
+        # representative baseline (adequate for GBT batching input).
+        _merged_aisle_feats = aisle_features_map.get(wave_ids[0], {})
+
+        # Replace all maps with the single merged super-wave
+        wave_ids          = [SUPER_WAVE_ID]
+        pick_location_map = {SUPER_WAVE_ID: _merged_pick}
+        operator_id_map   = {SUPER_WAVE_ID: _merged_op}
+        quantity_map      = {SUPER_WAVE_ID: _merged_qty}
+        aisle_features_map = {SUPER_WAVE_ID: _merged_aisle_feats}
+
+        n_merged = len(_merged_pick)
+        expected_pickers = n_merged // 27 + 1
+        print(
+            f"  Super-wave created: {n_merged} WAs from {n_waves} waves "
+            f"→ ~{expected_pickers} concurrent pickers "
+            f"(TROLLEY_CAPACITY=27)"
+        )
+
         # ── Step 6: Run 3 conditions ──────────────────────────────────────────
         all_condition_results: list[tuple[str, list[dict]]] = []
         summaries: list[dict] = []
 
-        for condition_label, batching_algo, routing_algo, penalty_weight in RQ1_CONDITIONS:
+        for condition_label, batching_algo, routing_algo, penalty_weight, balance_weight in RQ1_CONDITIONS:
             print()
             print(
                 f"  ── Running '{condition_label}' "
-                f"(batching={batching_algo}, routing={routing_algo}) "
-                f"× {n_reps} reps ──"
+                f"(batching={batching_algo}, routing={routing_algo}, "
+                f"β={balance_weight}) × {n_reps} reps ──"
             )
             t_cond_start = time.perf_counter()
 
@@ -406,9 +456,10 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
                 condition_label=condition_label,
                 batching_algo=batching_algo,
                 routing_algo=routing_algo,
-                wave_release_strategy="fixed_10min",
+                wave_release_strategy="simultaneous",   # all pickers launch at T=0
                 congestion_penalty_weight=penalty_weight,
-                edge_inflation_factor=3.0,
+                estimated_wait_time_s=3.0,              # S12: expected blocking delay ≈ BASE_PICK_TIME_S / 2
+                balance_weight=balance_weight,          # S12: β=0.5 for dtwo_joint, 0.0 elsewhere
                 dataset="footwear",
                 n_replications=n_reps,
                 random_seed_base=1000,
@@ -426,6 +477,7 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
                 predictor_path=MODEL_PATH,
                 aisle_features_map=aisle_features_map,
                 location_aisle_map=location_aisle_map,
+                aisle_geometry=aisle_geometry,
             )
 
             summary = aggregate_metrics(results)
@@ -480,6 +532,7 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
         f"({elapsed_total / 60:.1f} minutes)"
     )
     print()
+    return str(OUTPUT_CSV)
 
 
 # ── CLI entry point ────────────────────────────────────────────────────────────
@@ -491,8 +544,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--waves",
         type=int,
-        default=10,
-        help="Number of waves to sample (largest by WA count; default: 10)",
+        default=50,
+        help="Number of waves to load and merge into the super-wave (default: 50)",
     )
     parser.add_argument(
         "--reps",

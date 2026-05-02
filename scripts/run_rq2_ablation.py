@@ -174,12 +174,19 @@ def _build_aisle_features_map(
     wave_ids: list[int],
     aisle_segment_map: dict[str, int],
     location_aisle_map: dict[str, str],
-) -> dict[int, dict]:
+) -> tuple[dict[int, dict], dict[str, tuple[float, float]]]:
     """
     Build aisle_features_map: wave_id → aisle_label → AisleFeatures snapshot.
 
     Computes all the lookup dicts needed by compute_aisle_features_snapshot()
     once from the DB, then calls the snapshot function per wave.
+
+    Returns
+    -------
+    aisle_features_map : dict[wave_id, dict[aisle_label, AisleFeatures]]
+    aisle_geometry     : dict[aisle_label, (x_mid_cm, aisle_width_cm)]
+        Spatial geometry used to compute active_pickers_radius at inference
+        time with the same spatial filter as feature_engineering.py.
     """
     from agents.feature_engineering import LC_X, CC_X, RC_X
 
@@ -229,14 +236,17 @@ def _build_aisle_features_map(
             products_per_aisle.get(aisle, 0.0) / n_locs if n_locs > 0 else 0.0
         )
 
-    # ── cross_aisle_proximities from aisle_segments ───────────────────────────
+    # ── cross_aisle_proximities and aisle_geometry from aisle_segments ────────
     segments: list[AisleSegment] = session.query(AisleSegment).all()
     cross_aisle_proximities: dict[str, float] = {}
+    aisle_geometry: dict[str, tuple[float, float]] = {}
     for seg in segments:
         x_mid = (seg.x_start_cm + seg.x_end_cm) / 2.0
+        aisle_width = abs(seg.x_end_cm - seg.x_start_cm)
         cross_aisle_proximities[seg.label] = min(
             abs(x_mid - LC_X), abs(x_mid - CC_X), abs(x_mid - RC_X)
         )
+        aisle_geometry[seg.label] = (x_mid, max(aisle_width, 1.0))
 
     # ── Build per-wave snapshots ──────────────────────────────────────────────
     aisle_features_map: dict[int, dict] = {}
@@ -260,7 +270,7 @@ def _build_aisle_features_map(
     logger.info(
         f"AisleFeatures snapshots built for {len(aisle_features_map)} waves"
     )
-    return aisle_features_map
+    return aisle_features_map, aisle_geometry
 
 
 # ── Printing helpers ───────────────────────────────────────────────────────────
@@ -392,7 +402,7 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
 
         # ── Step 4: Build AisleFeatures snapshots ─────────────────────────────
         print("  Computing AisleFeatures snapshots for all waves …")
-        aisle_features_map = _build_aisle_features_map(
+        aisle_features_map, aisle_geometry = _build_aisle_features_map(
             session, wave_ids, aisle_segment_map, location_aisle_map
         )
 
@@ -425,7 +435,7 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
                 routing_algo=routing_algo,
                 wave_release_strategy="fixed_10min",
                 congestion_penalty_weight=penalty_weight,
-                edge_inflation_factor=3.0,
+                estimated_wait_time_s=3.0,              # S12: expected blocking delay ≈ BASE_PICK_TIME_S / 2
                 dataset="footwear",
                 n_replications=n_reps,
                 random_seed_base=1000,
@@ -443,6 +453,7 @@ def main(n_waves: int = 10, n_reps: int = 50) -> None:
                 predictor_path=MODEL_PATH,
                 aisle_features_map=aisle_features_map,
                 location_aisle_map=location_aisle_map,
+                aisle_geometry=aisle_geometry,
             )
 
             summary = aggregate_metrics(results)

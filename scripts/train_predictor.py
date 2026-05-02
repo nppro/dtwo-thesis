@@ -176,32 +176,47 @@ def main() -> None:
         _print_results_table(eval_metrics)
 
         # ── 4b. Threshold optimisation ───────────────────────────────────────
-        # Search over precision-recall curve to find the threshold that
-        # maximises F1.  Default threshold=0.5 is biased toward the majority
-        # class; the optimal threshold typically falls lower (~0.3) after
-        # balanced training.
+        # Search over the precision-recall curve to find the threshold that
+        # maximises F1.  Default 0.5 is biased toward the majority class;
+        # the optimal threshold typically falls lower (~0.3) after balanced
+        # training with class_weight="balanced" sample weights.
+        #
+        # FIX: previously used a Python for-loop calling predict_proba() one
+        # row at a time (O(n) Python overhead → system freeze on large test
+        # sets).  Replaced with a single vectorised sklearn batch call on the
+        # full test matrix — O(1) overhead regardless of test-set size.
         logger.info("Searching for F1-optimal decision threshold…")
-        y_proba_test = np.array([
-            predictor.predict_proba({f: float(X_test.iloc[i][f]) for f in X_test.columns})
-            for i in range(len(X_test))
-        ])
-        y_true_test = np.array(y_test, dtype=int)
+
+        # Vectorised batch inference — bypasses the Python-level row loop
+        # by calling the underlying sklearn model on the full NumPy matrix.
+        predictor._require_model()
+        X_test_matrix: np.ndarray = predictor._validate_features(X_test).values
+        y_proba_test: np.ndarray  = predictor._model.predict_proba(  # type: ignore[union-attr]
+            X_test_matrix
+        )[:, 1]
+        y_true_test: np.ndarray = np.array(y_test, dtype=int)
 
         precisions, recalls, thresholds = precision_recall_curve(
             y_true_test, y_proba_test
         )
-        # F1 for each threshold (thresholds has one fewer element than P/R arrays)
-        f1_scores = (
-            2 * precisions[:-1] * recalls[:-1]
-            / np.where(
-                (precisions[:-1] + recalls[:-1]) > 0,
-                precisions[:-1] + recalls[:-1],
-                1,
-            )
+        # precision_recall_curve returns arrays of length n_thresholds + 1;
+        # the last element is the degenerate (P=1, R=0) boundary point and
+        # has no corresponding threshold entry — slice it off before dividing.
+        p: np.ndarray = precisions[:-1]
+        r: np.ndarray = recalls[:-1]
+        denom: np.ndarray = p + r
+        # np.divide with out= + where= guard: writes 0.0 wherever denom == 0
+        # (i.e., both precision and recall are zero) instead of raising a
+        # RuntimeWarning and returning NaN, which would corrupt argmax().
+        f1_scores: np.ndarray = np.divide(
+            2.0 * p * r,
+            denom,
+            out=np.zeros_like(denom),
+            where=denom > 0.0,
         )
-        best_thresh_idx = int(np.argmax(f1_scores))
-        best_threshold  = float(thresholds[best_thresh_idx])
-        best_f1_thresh  = float(f1_scores[best_thresh_idx])
+        best_thresh_idx  = int(np.argmax(f1_scores))
+        best_threshold   = float(thresholds[best_thresh_idx])
+        best_f1_thresh   = float(f1_scores[best_thresh_idx])
         best_prec_thresh = float(precisions[best_thresh_idx])
         best_rec_thresh  = float(recalls[best_thresh_idx])
 
@@ -221,6 +236,20 @@ def main() -> None:
             best_eval["precision"] = best_prec_thresh
             best_eval["recall"]    = best_rec_thresh
 
+        # ── 4c. Persist threshold into predictor BEFORE save() ───────────────
+        # FIX: previously best_threshold was computed but never written back,
+        # so save() serialised the model with the default 0.5 threshold still
+        # in predictor.decision_threshold — the optimal threshold was lost on
+        # every training run.  Assigning here ensures the dict payload written
+        # by save() carries the correct threshold for deployment.
+        predictor.decision_threshold = best_threshold
+        logger.info(
+            f"decision_threshold set to {best_threshold:.4f} "
+            f"(F1={best_f1_thresh:.4f}, "
+            f"Precision={best_prec_thresh:.4f}, "
+            f"Recall={best_rec_thresh:.4f})"
+        )
+
         # ── 5. SHAP feature importance ───────────────────────────────────────
         logger.info(f"Computing SHAP values on {SHAP_SAMPLES} test samples…")
         predictor.explain(X_test, n_samples=SHAP_SAMPLES)
@@ -229,6 +258,7 @@ def main() -> None:
         _print_pass_fail(best_eval)
 
         # ── 7. Save model ────────────────────────────────────────────────────
+        # decision_threshold is now embedded in the dict payload by save().
         predictor.save(MODEL_OUT)
         print(f"  Model saved → {MODEL_OUT}\n")
 
