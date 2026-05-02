@@ -72,14 +72,17 @@ logger = logging.getLogger("dtwo.scripts.run_rq1_joint")
 OUTPUT_CSV = OUTPUT_DIR / "rq1_joint.csv"
 
 # ── RQ1 three conditions ───────────────────────────────────────────────────────
-# (condition_label, batching_algo, routing_algo, penalty_weight)
+# (condition_label, batching_algo, routing_algo, penalty_weight, balance_weight)
 # S11 fix: dtwo_joint penalty_weight raised 0.5 → 1.5 so the congestion
 # penalty term actively steers batches away from predicted hot aisles rather
 # than acting as a minor tie-breaker that the savings objective overrides.
-RQ1_CONDITIONS: list[tuple[str, str, str, float]] = [
-    ("fcfs_baseline", "fcfs",          "s_shape",          0.0),
-    ("sequential",    "ml_predictive", "s_shape",          0.5),
-    ("dtwo_joint",    "ml_predictive", "congestion_aware", 1.5),
+# S12 fix: dtwo_joint balance_weight=0.5 engages the workload-balance penalty.
+# balance_weight=0.0 for fcfs_baseline and sequential preserves their original
+# behaviour (FCFS and seed-based CW with no balance correction).
+RQ1_CONDITIONS: list[tuple[str, str, str, float, float]] = [
+    ("fcfs_baseline", "fcfs",          "s_shape",          0.0, 0.0),
+    ("sequential",    "ml_predictive", "s_shape",          0.5, 0.0),
+    ("dtwo_joint",    "ml_predictive", "congestion_aware", 1.5, 0.1),
 ]
 
 _SEP = "─" * 88
@@ -436,12 +439,12 @@ def main(n_waves: int = 50, n_reps: int = 50) -> None:
         all_condition_results: list[tuple[str, list[dict]]] = []
         summaries: list[dict] = []
 
-        for condition_label, batching_algo, routing_algo, penalty_weight in RQ1_CONDITIONS:
+        for condition_label, batching_algo, routing_algo, penalty_weight, balance_weight in RQ1_CONDITIONS:
             print()
             print(
                 f"  ── Running '{condition_label}' "
-                f"(batching={batching_algo}, routing={routing_algo}) "
-                f"× {n_reps} reps ──"
+                f"(batching={batching_algo}, routing={routing_algo}, "
+                f"β={balance_weight}) × {n_reps} reps ──"
             )
             t_cond_start = time.perf_counter()
 
@@ -453,6 +456,7 @@ def main(n_waves: int = 50, n_reps: int = 50) -> None:
                 wave_release_strategy="simultaneous",   # all pickers launch at T=0
                 congestion_penalty_weight=penalty_weight,
                 estimated_wait_time_s=3.0,              # S12: expected blocking delay ≈ BASE_PICK_TIME_S / 2
+                balance_weight=balance_weight,          # S12: β=0.5 for dtwo_joint, 0.0 elsewhere
                 dataset="footwear",
                 n_replications=n_reps,
                 random_seed_base=1000,

@@ -110,6 +110,7 @@ class ReplicationConfig:
     congestion_penalty_weight: float     # used by batching objective; NOT by routing (S12)
     dataset:                   str
     estimated_wait_time_s:     float = 3.0   # S12: tunable blocking-delay hyperparameter (seconds)
+    balance_weight:            float = 0.0   # S12: β — workload-balance penalty weight (0 = off)
     n_replications:            int   = 50
     random_seed_base:          int   = 1000
 
@@ -261,6 +262,14 @@ def run_replications(
             aisle_features_map.get(wave_id, {}) if aisle_features_map else {}
         )
 
+        if config.balance_weight == 0.0 and config.batching_algo != "fcfs":
+            logger.warning(
+                f"Replication {i+1}: running batching_algo='{config.batching_algo}' "
+                "with balance_weight=0.0. The workload balance penalty is "
+                "disabled. Set a non-zero balance_weight in ReplicationConfig "
+                "to enable it."
+            )
+
         if config.batching_algo == "fcfs":
             batches = form_fcfs_batches(proxy_was)
 
@@ -270,6 +279,7 @@ def run_replications(
                 aisle_features=wave_aisle_features,
                 penalty_weight=config.congestion_penalty_weight,
                 location_aisle_map=location_aisle_map,
+                balance_weight=config.balance_weight,
             )
 
         elif config.batching_algo == "posthoc_penalty":
@@ -285,6 +295,7 @@ def run_replications(
                     predictor=predictor,
                     aisle_features=wave_aisle_features,
                     location_aisle_map=location_aisle_map,
+                    balance_weight=config.balance_weight,
                 )
 
         elif config.batching_algo == "ml_predictive":
@@ -302,6 +313,7 @@ def run_replications(
                     G=G,
                     penalty_weight=config.congestion_penalty_weight,
                     location_aisle_map=location_aisle_map,
+                    balance_weight=config.balance_weight,
                 )
 
         else:
