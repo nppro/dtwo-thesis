@@ -369,6 +369,8 @@ def compute_live_block_probs(
             x_mid_a, w_a = aisle_geometry[aisle_label]
             radius_count: int = 0
             for other_label, other_occ in aisle_occupancy.items():
+                # Skip the current aisle and empty aisles early to avoid
+                # geometry lookup overhead in large warehouses.
                 if other_label == aisle_label or other_occ == 0:
                     continue
                 other_geom = aisle_geometry.get(other_label)
@@ -379,9 +381,11 @@ def compute_live_block_probs(
                     radius_count += other_occ
             active_radius: int = radius_count
         else:
-            # Fallback: global sum of all aisles (backward-compatible with
-            # the original implementation; semantically mismatched with the
-            # training feature which excludes the target aisle via fill_diagonal)
+            # Fallback: global sum of ALL aisles (including the target aisle
+            # itself), matching the original implementation exactly.
+            # Note: the training feature excludes the target row via
+            # np.fill_diagonal, so this path is semantically mismatched —
+            # use only when aisle_geometry is unavailable.
             active_radius = sum(aisle_occupancy.values())
 
         # Shallow copy — all values are float primitives, so this is safe
