@@ -359,7 +359,7 @@ def build_synthetic_graph(config: LayoutConfig) -> nx.Graph:
 
                 # Don't add duplicate edges
                 if not G.has_edge(u_label, v_label):
-                    G.add_edge(u_label, v_label, weight=dist, edge_type="aisle")
+                    G.add_edge(u_label, v_label, weight=dist, edge_type="cross_aisle")
 
     return G
 
