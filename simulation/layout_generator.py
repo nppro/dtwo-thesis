@@ -254,12 +254,16 @@ def build_synthetic_graph(config: LayoutConfig) -> nx.Graph:
         ]
 
     # Nav waypoints every NAV_STEP_CM from y=0 to y=aisle_length_cm.
+    # Ensure the exact endpoint at y=aisle_length_cm is included even when
+    # aisle_length_cm is not an exact multiple of NAV_STEP_CM.
     # m is 1-indexed so that the bottom waypoint is m=1 ("LC-01" = DEPOT).
-    n_nav_per_corridor = int(config.aisle_length_cm / NAV_STEP_CM) + 1
     nav_y_positions: list[float] = [
-        (m) * NAV_STEP_CM
-        for m in range(n_nav_per_corridor)
+        m * NAV_STEP_CM
+        for m in range(int(config.aisle_length_cm / NAV_STEP_CM) + 1)
     ]
+    if nav_y_positions[-1] != config.aisle_length_cm:
+        nav_y_positions.append(config.aisle_length_cm)
+    n_nav_per_corridor = len(nav_y_positions)
 
     # {nav_label: (x, y)} — needed later for corridor-entry connection
     nav_coords: dict[str, tuple[float, float]] = {}
