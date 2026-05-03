@@ -35,7 +35,7 @@ import enum
 import heapq
 import logging
 import random
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import networkx as nx
 
@@ -282,7 +282,7 @@ def release_threshold_adaptive(
     n_pickers_total: int = 5,
 ) -> bool:
     """
-    Release when queue depth exceeds TROLLEY_CAPACITY (27 orders).
+    Release when queue depth >= TROLLEY_CAPACITY (27 orders).
 
     Rationale: one full trolley waiting → enough work for one picker tour.
     Also release if queue non-empty AND ≥15 minutes elapsed (safety valve).
@@ -337,7 +337,7 @@ def release_dt_adaptive(
 
 # ── Strategy registry ──────────────────────────────────────────────────────────
 
-STRATEGIES: dict[str, object] = {
+STRATEGIES: dict[str, Callable[[float, int, int, float, int], bool]] = {
     "fixed_10min":        release_fixed_10min,
     "fixed_20min":        release_fixed_20min,
     "threshold_adaptive": release_threshold_adaptive,
@@ -462,7 +462,9 @@ def run_shift_simulation(
             return False
 
         # WAVE_SIZE_CAP: how many orders to dequeue this wave
-        n_available = max(1, n_pickers - active_pickers)
+        n_available = max(0, n_pickers - active_pickers)
+        if n_available == 0:
+            return False
         wave_size_cap = TROLLEY_CAPACITY * n_available
         dequeue_count = min(len(queue), wave_size_cap)
 

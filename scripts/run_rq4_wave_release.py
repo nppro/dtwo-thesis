@@ -49,6 +49,7 @@ import argparse
 import csv
 import itertools
 import random
+import statistics
 import sys
 from pathlib import Path
 from typing import Any
@@ -123,16 +124,6 @@ DEMAND_PROFILES: list[str] = [
 # 18-aisle synthetic layout (mid-size warehouse, RQ4 standard)
 _LAYOUT_CFG = LayoutConfig(n_aisles=18, n_cross_aisles=2, n_corridors=3)
 
-# ── session suppressor (same pattern as run_rq3_layout.py) ────────────────────
-
-class _SyntheticSession:
-    """Discards PickEvent / CongestionLog inserts that would violate FKs."""
-    def execute(self, *args: Any, **kwargs: Any) -> None:
-        pass
-
-    def flush(self) -> None:
-        pass
-
 
 # ── DB persistence helper ──────────────────────────────────────────────────────
 
@@ -161,10 +152,10 @@ def _persist_metrics(
             session.flush()  # populate run.id
 
             _METRIC_UNITS = {
-                "gini_coefficient":         "dimensionless",
-                "session_completion_time_s": "s",
-                "labor_utilization":         "dimensionless",
-                "throughput_lines_per_min":  "lines/min",
+                "gini_coefficient":         "fraction",
+                "session_completion_time_s": "seconds",
+                "labor_utilization":         "fraction",
+                "throughput_lines_per_min":  "lines_per_min",
             }
             for metric_name, unit in _METRIC_UNITS.items():
                 session.add(
@@ -279,7 +270,6 @@ def _compute_stats(rows: list[dict]) -> dict[str, Any]:
         for s in STRATEGY_NAMES:
             vals = groups[s]
             if vals:
-                vals_sorted = sorted(vals)
                 n = len(vals)
                 mean = sum(vals) / n
                 # 95% CI via t-distribution (normal approximation for n≥30)
@@ -291,7 +281,7 @@ def _compute_stats(rows: list[dict]) -> dict[str, Any]:
                 desc[s] = {
                     "n": n,
                     "mean": round(mean, 4),
-                    "median": round(vals_sorted[n // 2], 4),
+                    "median": round(statistics.median(vals), 4),
                     "sd": round(
                         (sum((v - mean) ** 2 for v in vals) / max(n - 1, 1)) ** 0.5, 4
                     ),

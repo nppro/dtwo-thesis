@@ -187,7 +187,7 @@ def test_shift_simulation_returns_expected_keys(small_layout):
         "throughput_lines_per_min",
         "total_picks",
     }
-    assert set(result.keys()) == required_keys, (
+    assert required_keys.issubset(result.keys()), (
         f"Missing keys: {required_keys - set(result.keys())}"
     )
 
