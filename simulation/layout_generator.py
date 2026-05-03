@@ -214,13 +214,10 @@ def build_synthetic_graph(config: LayoutConfig) -> nx.Graph:
     ]
 
     # y positions: evenly spaced from 0 to aisle_length_cm
-    if config.locs_per_aisle == 1:
-        loc_y_positions = [config.aisle_length_cm / 2.0]
-    else:
-        loc_y_positions = [
-            j * config.aisle_length_cm / (config.locs_per_aisle - 1)
-            for j in range(config.locs_per_aisle)
-        ]
+    loc_y_positions = [
+        j * config.aisle_length_cm / (config.locs_per_aisle - 1)
+        for j in range(config.locs_per_aisle)
+    ]
 
     # Add loc nodes and within-aisle edges
     for i in range(config.n_aisles):
