@@ -1,4 +1,15 @@
-export default function StatusBanner({ services, isLoading }) {
+import type { ReactElement } from 'react'
+import type { ServiceHealth } from '../types/health'
+
+export interface StatusBannerProps {
+  services: ServiceHealth[]
+  isLoading: boolean
+}
+
+export default function StatusBanner({
+  services,
+  isLoading,
+}: StatusBannerProps): ReactElement {
   if (isLoading) {
     return (
       <div className="banner-warn">
@@ -7,14 +18,14 @@ export default function StatusBanner({ services, isLoading }) {
     )
   }
 
-  const degraded = services.filter(s => s.status === 'error')
+  const degraded = services.filter((service) => service.status === 'error')
 
   if (degraded.length > 0) {
     return (
       <div className="banner-error">
         ✗ System Degraded —{' '}
         <strong>{degraded.length}</strong> service(s) affected:{' '}
-        {degraded.map(s => s.name).join(', ')}
+        {degraded.map((service) => service.name).join(', ')}
       </div>
     )
   }
