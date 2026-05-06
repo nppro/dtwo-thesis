@@ -46,15 +46,11 @@ export default function ServiceCard({
   const config = STATUS_CONFIG[status] ?? STATUS_CONFIG.loading
 
   return (
-    <div className="dtwo-card flex flex-col gap-3">
+    <div className="dtwo-card-pad flex flex-col gap-3">
       {/* Header row */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2.5">
-          <Icon
-            size={18}
-            className="shrink-0"
-            style={{ color: 'var(--color-dtwo-muted)' }}
-          />
+          <Icon size={18} className="shrink-0 text-muted" />
           <span className="font-semibold text-sm">{name}</span>
         </div>
         {/* <span className="version-badge">{version}</span> */}
@@ -67,9 +63,7 @@ export default function ServiceCard({
       </div>
 
       {/* Detail text */}
-      <p className="text-xs" style={{ color: 'var(--color-dtwo-muted)' }}>
-        {detail}
-      </p>
+      <p className="text-xs text-muted">{detail}</p>
     </div>
   )
 }
