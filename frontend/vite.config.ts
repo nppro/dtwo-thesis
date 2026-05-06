@@ -5,7 +5,7 @@ import tailwindcss from '@tailwindcss/vite'
 export default defineConfig({
   plugins: [
     react(),
-    tailwindcss(),   // ← Tailwind v4 Vite plugin, must come after react()
+    tailwindcss(),
   ],
   server: {
     host: '0.0.0.0',
@@ -14,7 +14,7 @@ export default defineConfig({
       '/api': {
         target: 'http://api:8000',
         changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/api/, '')
+        rewrite: (path: string): string => path.replace(/^\/api/, ''),
       }
     }
   }

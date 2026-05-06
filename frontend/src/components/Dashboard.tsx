@@ -1,9 +1,10 @@
+import type { ReactElement } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { fetchServices } from '../api/health'
 import ServiceCard from './ServiceCard'
 import StatusBanner from './StatusBanner'
 
-function SkeletonCard() {
+function SkeletonCard(): ReactElement {
   return (
     <div className="dtwo-card flex flex-col gap-3">
       <div className="skeleton h-4 w-2/3" />
@@ -13,7 +14,7 @@ function SkeletonCard() {
   )
 }
 
-export default function Dashboard() {
+export default function Dashboard(): ReactElement {
   const { data, isLoading, isError, dataUpdatedAt } = useQuery({
     queryKey: ['services'],
     queryFn: fetchServices,
@@ -22,10 +23,10 @@ export default function Dashboard() {
     retryDelay: 2000,
   })
 
-  const services  = data?.services ?? []
+  const services = data?.services ?? []
   const timestamp = dataUpdatedAt
     ? new Date(dataUpdatedAt).toLocaleTimeString('en-GB', { hour12: false })
-    : '—'
+    : '-'
 
   return (
     <div className="min-h-full flex flex-col">
@@ -62,7 +63,7 @@ export default function Dashboard() {
             ? Array.from({ length: 4 }).map((_, i) => (
                 <SkeletonCard key={i} />
               ))
-            : services.map(svc => (
+            : services.map((svc) => (
                 <ServiceCard key={svc.name} {...svc} />
               ))
           }

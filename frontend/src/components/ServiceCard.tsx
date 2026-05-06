@@ -1,35 +1,48 @@
+import type { ReactElement } from 'react'
 import { Database, Server, Cpu, Monitor } from 'lucide-react'
+import type { LucideIcon } from 'lucide-react'
+import type { ServiceHealth, ServiceIcon, ServiceStatus } from '../types/health'
 
-const ICONS = {
+const ICONS: Record<ServiceIcon, LucideIcon> = {
   database: Database,
-  server:   Server,
-  cpu:      Cpu,
-  monitor:  Monitor,
+  server: Server,
+  cpu: Cpu,
+  monitor: Monitor,
 }
 
-const STATUS_CONFIG = {
+interface StatusConfig {
+  dot: string
+  label: string
+  text: string
+}
+
+const STATUS_CONFIG: Record<ServiceStatus, StatusConfig> = {
   ok: {
-    dot:   'status-dot status-dot-ok',
+    dot: 'status-dot status-dot-ok',
     label: 'status-label-ok',
-    text:  'Operational',
+    text: 'Operational',
   },
   error: {
-    dot:   'status-dot status-dot-error',
+    dot: 'status-dot status-dot-error',
     label: 'status-label-error',
-    text:  'Degraded',
+    text: 'Degraded',
   },
   loading: {
-    dot:   'status-dot status-dot-loading',
+    dot: 'status-dot status-dot-loading',
     label: 'status-label-loading',
-    text:  'Checking...',
+    text: 'Checking...',
   },
 }
 
-export default function ServiceCard({ name, icon, status, detail, version }) {
+export type ServiceCardProps = ServiceHealth
 
-  console.log({ name, icon, status, detail, version });
-
-  const Icon   = ICONS[icon] ?? Server
+export default function ServiceCard({
+  name,
+  icon,
+  status,
+  detail,
+}: ServiceCardProps): ReactElement {
+  const Icon = ICONS[icon]
   const config = STATUS_CONFIG[status] ?? STATUS_CONFIG.loading
 
   return (
