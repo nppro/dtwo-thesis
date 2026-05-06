@@ -11,11 +11,7 @@ export default function StatusBanner({
   isLoading,
 }: StatusBannerProps): ReactElement {
   if (isLoading) {
-    return (
-      <div className="banner-warn">
-        ◌ Checking system status...
-      </div>
-    )
+    return <div className="banner-warn">Checking system status...</div>
   }
 
   const degraded = services.filter((service) => service.status === 'error')
@@ -23,16 +19,13 @@ export default function StatusBanner({
   if (degraded.length > 0) {
     return (
       <div className="banner-error">
-        ✗ System Degraded —{' '}
-        <strong>{degraded.length}</strong> service(s) affected:{' '}
+        System degraded: <strong>{degraded.length}</strong> service(s) affected:{' '}
         {degraded.map((service) => service.name).join(', ')}
       </div>
     )
   }
 
   return (
-    <div className="banner-ok">
-      ✓ All Systems Operational
-    </div>
+    <div className="banner-ok">All systems operational</div>
   )
 }
