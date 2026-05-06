@@ -221,6 +221,54 @@ class WarehouseHeatmapResponse(BaseModel):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# 3b. Warehouse cells schema (added S15c)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class ShelfCellSchema(BaseModel):
+    """Bounding box of one shelf cell in warehouse centimetres."""
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+
+class CellsMetaSchema(BaseModel):
+    wh_x_range: tuple[float, float]        # [86.0, 666.0]
+    wh_y_range: tuple[float, float]        # [0.0, 1440.0]
+    level_heights_cm: dict[str, float]     # {"1":0,"2":30,"3":60,"4":90}
+    shelf_height_cm: float                 # 25.0
+
+
+class NavWaypointSchema(BaseModel):
+    label: str
+    x: float
+    y: float
+    corridor: str                          # "LC" | "CC" | "RC"
+
+
+class WarehouseCellsResponse(BaseModel):
+    """
+    GET /api/warehouse/cells — per-level shelf cell coordinates for 3D rendering.
+    cells keys are string level numbers: "1","2","3","4".
+    """
+    meta: CellsMetaSchema
+    cells: dict[str, list[ShelfCellSchema]]
+    waypoints: list[NavWaypointSchema]
+
+
+class WarehouseLevelCellsResponse(BaseModel):
+    """
+    GET /api/warehouse/cells/{z_level} — shelf cells for a single vertical level.
+    z_level ∈ {1, 2, 3, 4} corresponds to Layout_Z{n}.0.svg.
+    """
+    z_level: int
+    n_cells: int
+    cells: list[ShelfCellSchema]
+    meta: CellsMetaSchema
+    waypoints: list[NavWaypointSchema]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # 4. Health schemas
 # ══════════════════════════════════════════════════════════════════════════════
 

@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 
 from db.models import (
     CustomerOrder, NavigationWaypoint, Operator, OrderLine,
-    PickingWave, Product, StorageLocation, WaveAssignment,
+    PickingWave, Product, ShelfCell, StorageLocation, WaveAssignment,
 )
 from db.session import get_sync_session
 from scripts.load_csv import safe_read_csv
@@ -512,6 +512,92 @@ def ingest_nav_waypoints(
     return len(rows)
 
 
+# ── PASS 6: Shelf Cells from SVG ─────────────────────────
+
+def _parse_svg_shelf_cells(svg_path: Path) -> list[dict]:
+    """
+    Parse one Layout_Z{n}.0.svg file and return a list of shelf cell dicts.
+    Each dict: {z_level, x1_cm, y1_cm, x2_cm, y2_cm}
+
+    Algorithm (verified on all 4 SVG files):
+    - Matplotlib plot area: SVG x=[270,1944], y=[172.8,1281.6]
+    - Warehouse cm:         x=[86,666],       y=[0,1440]
+    - Y axis is FLIPPED (Matplotlib convention)
+    - Shelf cells are rectangular <path> elements with clip-path attribute
+    """
+    import re
+
+    # Extract z_level from filename (e.g. "Layout_Z3.0.svg" → 3)
+    stem = svg_path.stem                       # "Layout_Z3.0"
+    z_level = int(float(stem.split("_Z")[-1]))  # 3
+
+    SVG_X_MIN, SVG_X_MAX = 270.0, 1944.0
+    SVG_Y_MIN, SVG_Y_MAX = 172.8, 1281.6      # top, bottom (Y flipped)
+    WH_X_MIN,  WH_X_MAX  = 86.0, 666.0
+    WH_Y_MIN,  WH_Y_MAX  = 0.0, 1440.0
+
+    def svg_to_wh(sx: float, sy: float) -> tuple[float, float]:
+        wx = WH_X_MIN + (sx - SVG_X_MIN) / (SVG_X_MAX - SVG_X_MIN) * (WH_X_MAX - WH_X_MIN)
+        wy = WH_Y_MIN + (SVG_Y_MAX - sy) / (SVG_Y_MAX - SVG_Y_MIN) * (WH_Y_MAX - WH_Y_MIN)
+        return round(wx, 1), round(wy, 1)
+
+    RECT_RE = re.compile(
+        r'<path\s[^>]*d="M\s*([\d.]+)\s+([\d.]+)\s*\n?'
+        r'L\s*([\d.]+)\s+([\d.]+)\s*\n?'
+        r'L\s*([\d.]+)\s+([\d.]+)\s*\n?'
+        r'L\s*([\d.]+)\s+([\d.]+)\s*\n?z\s*"[^>]*clip-path[^>]*/>'
+    , re.DOTALL)
+
+    content = svg_path.read_text(encoding="utf-8")
+    cells = []
+    for m in RECT_RE.finditer(content):
+        xs = [float(m.group(i)) for i in (1, 3, 5, 7)]
+        ys = [float(m.group(i)) for i in (2, 4, 6, 8)]
+        x1, y1 = svg_to_wh(min(xs), max(ys))   # max SVG y → min wh y (Y flipped)
+        x2, y2 = svg_to_wh(max(xs), min(ys))
+        cells.append({
+            "z_level": z_level,
+            "x1_cm": x1, "y1_cm": y1,
+            "x2_cm": x2, "y2_cm": y2,
+        })
+
+    return cells
+
+
+def ingest_shelf_cells(
+    data_dir: Path,
+    session: Session,
+    batch_size: int,
+) -> int:
+    """
+    Parse Layout_Z{1-4}.0.svg and upsert into shelf_cells table.
+
+    Idempotent: ON CONFLICT (z_level, x1_cm, y1_cm) DO NOTHING.
+    Returns total number of rows processed.
+    """
+    svgs = sorted(data_dir.glob("Layout_Z*.svg"))
+    if not svgs:
+        logger.warning(
+            f"No Layout_Z*.svg files found in {data_dir} — shelf_cells not populated"
+        )
+        return 0
+
+    all_rows: list[dict] = []
+    for svg_path in svgs:
+        rows = _parse_svg_shelf_cells(svg_path)
+        logger.info(f"  {svg_path.name}: {len(rows)} cells parsed")
+        all_rows.extend(rows)
+
+    _bulk_upsert(
+        session, ShelfCell, all_rows,
+        conflict_cols=["z_level", "x1_cm", "y1_cm"],
+        batch_size=batch_size,
+    )
+    session.flush()
+    logger.info(f"Shelf cells total: {len(all_rows)} rows upserted")
+    return len(all_rows)
+
+
 # ── Dry-run validation (no DB connection needed) ──────────
 
 def dry_run_validation(data_dir: Path) -> None:
@@ -617,6 +703,10 @@ def run_ingestion(
         logger.info("── PASS 5: nav_waypoints")
         nav_csv = data_dir / "Support_Points_Navigation.csv"
         ingest_nav_waypoints(nav_csv, session, batch_size)
+
+        # PASS 6 — shelf cells from SVG files (no FK dependencies)
+        logger.info("── PASS 6: shelf_cells (SVG layout parsing)")
+        ingest_shelf_cells(data_dir, session, batch_size)
 
         session.commit()
         logger.info("Transaction committed successfully")
