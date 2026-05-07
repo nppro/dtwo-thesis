@@ -429,15 +429,22 @@ async def get_warehouse_scene(
     ]
 
     # ── 2. Shelf cells with pre-computed centres ───────────────────────────────
+    # DISTINCT ON guarantees exactly one row per shelf cell.
+    # The ±1 cm tolerance in the JOIN can match a storage location to multiple
+    # adjacent cells; without DISTINCT ON the payload is inflated (~8% extra rows),
+    # causing duplicate overlapping boxes in the InstancedMesh.
+    # NULLS LAST keeps the first non-null original_location when multiple match.
     cells_result = await db.execute(text("""
-        SELECT sc.z_level, sc.x1_cm, sc.y1_cm, sc.x2_cm, sc.y2_cm,
+        SELECT DISTINCT ON (sc.z_level, sc.x1_cm, sc.y1_cm, sc.x2_cm, sc.y2_cm)
+               sc.z_level, sc.x1_cm, sc.y1_cm, sc.x2_cm, sc.y2_cm,
                sl.original_location
         FROM shelf_cells sc
         LEFT JOIN storage_locations sl
             ON sl.x_cm BETWEEN sc.x1_cm - 1 AND sc.x2_cm + 1
            AND sl.y_cm BETWEEN sc.y1_cm - 1 AND sc.y2_cm + 1
            AND sl.z_cm = sc.z_level
-        ORDER BY sc.z_level, sc.y1_cm, sc.x1_cm
+        ORDER BY sc.z_level, sc.x1_cm, sc.y1_cm, sc.x2_cm, sc.y2_cm,
+                 sl.original_location NULLS LAST
     """))
     cells: dict[str, list[SceneCellItem]] = {"1": [], "2": [], "3": [], "4": []}
     for z_level, x1, y1, x2, y2, loc_id in cells_result.fetchall():

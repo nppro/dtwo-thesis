@@ -1,373 +1,308 @@
+import { Activity, Boxes, Pause, Play, Wifi, WifiOff } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactElement } from 'react'
-import { AlertCircle } from 'lucide-react'
-import { warehouseService } from '../../services/modules/WarehouseService'
-import type {
-  WarehouseCell,
-  WarehouseCellStatus,
-  WarehouseCellsResponse,
-  NavWaypoint,
-} from '../../types/warehouse'
-import { BottomSimulationTimeline } from './warehouse/BottomSimulationTimeline'
-import { FloatingMetricsPanel } from './warehouse/FloatingMetricsPanel'
-import { FloatingSimulationControls } from './warehouse/FloatingSimulationControls'
-import { SelectedObjectDrawer } from './warehouse/SelectedObjectDrawer'
-import { SimulationTopbar } from './warehouse/SimulationTopbar'
-import { WarehouseCanvasHero } from './warehouse/WarehouseCanvasHero'
-import type {
-  PickerAgentState,
-  SelectedWarehouseObject,
-  SimulationSpeed,
-  WarehouseLayers,
-  WarehouseLayoutLevel,
-  WarehouseSceneBounds,
-  WarehouseStrategy,
-} from './warehouse/types'
+import { useWarehouseScene } from '../../hooks/useWarehouseScene'
+import type { DynamicCellState, SceneCellItem, WarehouseLevel } from '../../types/warehouseScene'
+import { flattenCells, type RenderCell } from '../simulation/sceneRenderUtils'
+import { LayerControls } from '../simulation/LayerControls'
+import { LevelSelector } from '../simulation/LevelSelector'
+import { SceneErrorCard } from '../simulation/SceneErrorCard'
+import { SceneLoadingOverlay } from '../simulation/SceneLoadingOverlay'
+import { SimulationStatusPanel } from '../simulation/SimulationStatusPanel'
+import { WarehouseCanvas } from '../simulation/WarehouseCanvas'
+import { WaveSelector } from '../simulation/WaveSelector'
+import { CongestionLegend } from '../simulation/CongestionLegend'
 
-function cellStatusForIndex(index: number): {
-  status: WarehouseCellStatus
-  occupancy: number
-} {
-  if (index % 37 === 0) return { status: 'blocked', occupancy: 1 }
-  if (index % 17 === 0) return { status: 'reserved', occupancy: 1 }
-  if (index % 11 === 0) return { status: 'occupied', occupancy: 1 }
-  return { status: 'empty', occupancy: 0 }
+function formatSeconds(totalSeconds: number): string {
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
 
-function mapCells(response: WarehouseCellsResponse): WarehouseCell[] {
-  return Object.entries(response.cells).flatMap(([level, levelCells]) => {
-    const zLevel = Number(level)
-    const levelBaseHeightCm = response.meta.level_heights_cm[level] ?? 0
-
-    return levelCells.map((cell, index) => {
-      const { status, occupancy } = cellStatusForIndex(index)
-      const xMid = cell.x1 + Math.abs(cell.x2 - cell.x1) / 2
-      const yMid = cell.y1 + Math.abs(cell.y2 - cell.y1) / 2
-      const shelfId = getShelfId(yMid)
-      const zone = getZone(xMid, yMid)
-
-      const mappedCell = warehouseService.toWarehouseCell({
-        cell,
-        zLevel,
-        shelfHeightCm: response.meta.shelf_height_cm,
-        levelBaseHeightCm,
-        index,
-        status,
-        occupancy,
-      })
-
-      return {
-        ...mappedCell,
-        shelfId,
-        zone,
-        itemId: status === 'occupied' ? `SKU-${zLevel}${String(index).padStart(4, '0')}` : undefined,
-      }
-    })
-  })
+function findSelectedCell(
+  cellsByLevel: Readonly<Record<string, readonly SceneCellItem[]>>,
+  mapper: ReturnType<typeof useWarehouseScene>['mapper'],
+  dynamicStatusById: Readonly<Record<string, DynamicCellState>>,
+  selectedCellId: string | null,
+): RenderCell | null {
+  if (!mapper || !selectedCellId) return null
+  return flattenCells(cellsByLevel, mapper, dynamicStatusById).find((cell) => cell.id === selectedCellId) ?? null
 }
 
-function getShelfId(yCm: number): string {
-  const shelfIndex = Math.min(24, Math.max(0, Math.floor(yCm / (1440 / 25))))
-
-  if (shelfIndex < 7) {
-    return `LC-${String(shelfIndex + 1).padStart(2, '0')}-LC-${String(shelfIndex + 2).padStart(2, '0')}`
-  }
-
-  if (shelfIndex < 16) {
-    const start = shelfIndex + 1
-    return `LC-${String(start).padStart(2, '0')}-LC-${String(start + 1).padStart(2, '0')}`
-  }
-
-  const start = shelfIndex - 8
-  return `RC-${String(start).padStart(2, '0')}-RC-${String(start + 1).padStart(2, '0')}`
+function statusClass(status: string): string {
+  if (status === 'occupied') return 'bg-success-soft text-success'
+  if (status === 'blocked') return 'bg-danger-soft text-danger'
+  if (status === 'reserved') return 'bg-warning-soft text-warning'
+  return 'bg-primary-soft text-primary'
 }
 
-function getZone(xCm: number, yCm: number): string {
-  if (yCm > 1180) return 'Zone E — Staging / Packing'
-  if (xCm < 360 && yCm < 720) return 'Zone A — Upper-left Storage'
-  if (xCm < 360) return 'Zone B — Lower-left Storage'
-  if (xCm > 420 && yCm < 1000) return 'Zone C — Upper-right Storage'
-  return 'Zone D — Main Corridor'
+interface SelectedCellDrawerProps {
+  readonly cell: RenderCell | null
+  readonly open: boolean
+  readonly onClose: () => void
 }
 
-function getBounds(cells: readonly WarehouseCell[], waypoints: readonly NavWaypoint[]): WarehouseSceneBounds {
-  if (cells.length === 0) {
-    return { minX: -1, maxX: 1, minZ: -1, maxZ: 1, centerX: 0, centerZ: 0, width: 1, depth: 1 }
-  }
+function SelectedCellDrawer({ cell, open, onClose }: SelectedCellDrawerProps): ReactElement | null {
+  if (!open) return null
 
-  const xs = [
-    ...cells.flatMap((cell) => [cell.source.x1, cell.source.x2]),
-    ...waypoints.map((waypoint) => waypoint.x),
-  ]
-  const zs = [
-    ...cells.flatMap((cell) => [cell.source.y1, cell.source.y2]),
-    ...waypoints.map((waypoint) => waypoint.y),
-  ]
-  const minX = Math.min(...xs)
-  const maxX = Math.max(...xs)
-  const minZ = Math.min(...zs)
-  const maxZ = Math.max(...zs)
+  return (
+    <aside className="absolute bottom-0 right-0 top-0 z-30 w-full max-w-sm border-l border-slate-200 bg-white/96 p-5 shadow-2xl backdrop-blur">
+      <div className="mb-5 flex items-start justify-between">
+        <div>
+          <p className="text-xs font-bold uppercase tracking-wide text-slate-500">Selected cell</p>
+          <h2 className="mt-1 text-xl font-bold text-slate-950">{cell?.id ?? 'No cell selected'}</h2>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50"
+        >
+          Close
+        </button>
+      </div>
 
-  return {
-    minX,
-    maxX,
-    minZ,
-    maxZ,
-    centerX: minX + (maxX - minX) / 2,
-    centerZ: minZ + (maxZ - minZ) / 2,
-    width: maxX - minX,
-    depth: maxZ - minZ,
-  }
-}
-
-const pickerAgents: readonly PickerAgentState[] = [
-  {
-    id: 'P-01',
-    status: 'moving',
-    position: [-35, 2.8, -48],
-    route: [[-54, 0.3, -48], [-22, 0.3, -20], [26, 0.3, 12]],
-    delayMinutes: 0,
-    nextTarget: 'z1-128',
-  },
-  {
-    id: 'P-02',
-    status: 'picking',
-    position: [24, 2.8, -34],
-    route: [[16, 0.3, -58], [24, 0.3, -34], [46, 0.3, -14]],
-    delayMinutes: 1,
-    nextTarget: 'z2-044',
-  },
-  {
-    id: 'P-03',
-    status: 'idle',
-    position: [42, 2.8, 58],
-    route: [[38, 0.3, 44], [42, 0.3, 58]],
-    delayMinutes: 0,
-    nextTarget: 'Packing queue',
-  },
-  {
-    id: 'P-04',
-    status: 'blocked',
-    position: [-5, 2.8, 28],
-    route: [[-28, 0.3, 28], [-5, 0.3, 28], [18, 0.3, 34]],
-    delayMinutes: 6,
-    nextTarget: 'Zone D crossover',
-  },
-]
-
-const defaultLayers: WarehouseLayers = {
-  rackFrames: true,
-  emptySlots: true,
-  occupiedItems: true,
-  cellIds: false,
-  showAllLevels: true,
-  highlightSelectedLevel: true,
-  heatmap: true,
-  pickerRoutes: true,
-  zoneLabels: true,
-  navigationGraph: false,
-  skuDensity: false,
+      {cell ? (
+        <div className="space-y-4">
+          <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-bold ${statusClass(String(cell.status))}`}>
+            {String(cell.status)}
+          </span>
+          <dl className="grid grid-cols-2 gap-3 text-sm">
+            <div className="rounded-xl bg-slate-50 p-3">
+              <dt className="text-xs text-slate-500">Level</dt>
+              <dd className="mt-1 font-bold text-slate-900">Z{cell.level}.0</dd>
+            </div>
+            <div className="rounded-xl bg-slate-50 p-3">
+              <dt className="text-xs text-slate-500">Item</dt>
+              <dd className="mt-1 font-bold text-slate-900">{cell.itemId ?? 'None'}</dd>
+            </div>
+            <div className="rounded-xl bg-slate-50 p-3">
+              <dt className="text-xs text-slate-500">Shelf row</dt>
+              <dd className="mt-1 font-bold text-slate-900">{cell.cell.shelf_row ?? cell.cell.shelf_id ?? 'Backend value missing'}</dd>
+            </div>
+            <div className="rounded-xl bg-slate-50 p-3">
+              <dt className="text-xs text-slate-500">Zone</dt>
+              <dd className="mt-1 font-bold text-slate-900">{cell.cell.zone ?? cell.cell.aisle_id ?? 'Backend value missing'}</dd>
+            </div>
+          </dl>
+          <div className="rounded-2xl border border-slate-200 p-4">
+            <p className="text-xs font-bold uppercase tracking-wide text-slate-500">Coordinates cm</p>
+            <p className="mt-2 font-mono text-xs text-slate-700">
+              x {cell.cell.cx ?? cell.cell.x ?? 0}, y {cell.cell.cy ?? cell.cell.y ?? 0}, z {cell.cell.cz ?? cell.cell.z ?? 0}
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 p-4">
+            <p className="text-xs font-bold uppercase tracking-wide text-slate-500">Dimensions world units</p>
+            <p className="mt-2 font-mono text-xs text-slate-700">
+              {cell.size.map((value) => value.toFixed(2)).join(' x ')}
+            </p>
+          </div>
+        </div>
+      ) : (
+        <p className="text-sm text-slate-600">Select an occupied item or enable empty slots to inspect storage coordinates.</p>
+      )}
+    </aside>
+  )
 }
 
 export default function WarehouseDashboardPage(): ReactElement {
-  const [cells, setCells] = useState<WarehouseCell[]>([])
-  const [waypoints, setWaypoints] = useState<NavWaypoint[]>([])
-  const [selectedCellId, setSelectedCellId] = useState<string | null>(null)
-  const [selectedObject, setSelectedObject] = useState<SelectedWarehouseObject>(null)
-  const [searchTerm, setSearchTerm] = useState('')
-  const [layout, setLayout] = useState<WarehouseLayoutLevel>('Z1.0')
-  const [strategy, setStrategy] = useState<WarehouseStrategy>('DTWO Joint')
-  const [dataset, setDataset] = useState('footwear')
-  const [speed, setSpeed] = useState<SimulationSpeed>('1x')
+  const sceneState = useWarehouseScene()
   const [isRunning, setIsRunning] = useState(true)
   const [simulationSeconds, setSimulationSeconds] = useState(47 * 60 + 12)
-  const [layers, setLayers] = useState<WarehouseLayers>(defaultLayers)
-  const [isLayoutLoading, setIsLayoutLoading] = useState(true)
-  const [isDetailLoading, setIsDetailLoading] = useState(false)
-  const [isDrawerOpen, setIsDrawerOpen] = useState(false)
-  const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [searchTerm, setSearchTerm] = useState('')
 
   useEffect(() => {
-    if (!isRunning) return
-
-    const multiplier = speed === '5x' ? 5 : speed === '2x' ? 2 : 1
+    if (!isRunning) return undefined
     const intervalId = window.setInterval(() => {
-      setSimulationSeconds((value) => value + multiplier)
+      setSimulationSeconds((value) => value + 1)
     }, 1000)
-
     return () => window.clearInterval(intervalId)
-  }, [isRunning, speed])
+  }, [isRunning])
 
-  useEffect(() => {
-    let isMounted = true
+  const selectedCell = useMemo(
+    () =>
+      sceneState.scene
+        ? findSelectedCell(
+            sceneState.scene.cells,
+            sceneState.mapper,
+            sceneState.dynamicCellStatusById,
+            sceneState.selectedCellId,
+          )
+        : null,
+    [sceneState.dynamicCellStatusById, sceneState.mapper, sceneState.scene, sceneState.selectedCellId],
+  )
 
-    async function fetchLayout(): Promise<void> {
-      setIsLayoutLoading(true)
-      setErrorMessage(null)
-
-      try {
-        const response = await warehouseService.getWarehouseCells()
-        const mappedCells = mapCells(response)
-
-        if (!isMounted) return
-
-        setCells(mappedCells)
-        setWaypoints([...response.waypoints])
-        setSelectedCellId(mappedCells[0]?.id ?? null)
-      } catch {
-        if (isMounted) {
-          setErrorMessage('Unable to connect to the warehouse API.')
-        }
-      } finally {
-        if (isMounted) {
-          setIsLayoutLoading(false)
-        }
-      }
-    }
-
-    void fetchLayout()
-
-    return () => {
-      isMounted = false
-    }
-  }, [])
-
-  useEffect(() => {
-    if (!selectedCellId) return
-
-    const cellId = selectedCellId
-    let isMounted = true
-
-    async function fetchCellDetail(): Promise<void> {
-      setIsDetailLoading(true)
-      setErrorMessage(null)
-
-      try {
-        const detail = await warehouseService.getWarehouseCell(cellId)
-        const localCell = cells.find((cell) => cell.id === cellId)
-
-        if (isMounted) {
-          setSelectedObject({ type: 'cell', item: localCell ?? detail })
-          setIsDrawerOpen(true)
-        }
-      } catch {
-        if (isMounted) {
-          setErrorMessage(`Unable to load cell ${cellId}.`)
-        }
-      } finally {
-        if (isMounted) {
-          setIsDetailLoading(false)
-        }
-      }
-    }
-
-    void fetchCellDetail()
-
-    return () => {
-      isMounted = false
-    }
-  }, [cells, selectedCellId])
-
-  const bounds = useMemo(() => getBounds(cells, waypoints), [cells, waypoints])
-
-  const matchingCells = useMemo(() => {
+  const cellMatches = useMemo(() => {
+    if (!sceneState.scene || !sceneState.mapper) return []
     const query = searchTerm.trim().toLowerCase()
-    const source = query
-      ? cells.filter((cell) => cell.id.toLowerCase().includes(query))
-      : cells
+    if (!query) return []
+    return flattenCells(sceneState.scene.cells, sceneState.mapper, sceneState.dynamicCellStatusById)
+      .filter((cell) => cell.id.toLowerCase().includes(query))
+      .slice(0, 8)
+  }, [sceneState.dynamicCellStatusById, sceneState.mapper, sceneState.scene, searchTerm])
 
-    return source.slice(0, 90)
-  }, [cells, searchTerm])
+  if (sceneState.sceneError) {
+    return <SceneErrorCard message={sceneState.sceneError} onRetry={sceneState.retryScene} />
+  }
 
-  const matchingPickers = useMemo(() => {
-    const query = searchTerm.trim().toLowerCase()
-    if (!query) return pickerAgents
-    return pickerAgents.filter((picker) => picker.id.toLowerCase().includes(query))
-  }, [searchTerm])
-
-  const simulationTime = useMemo(() => {
-    const minutes = Math.floor(simulationSeconds / 60)
-    const seconds = simulationSeconds % 60
-    return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
-  }, [simulationSeconds])
+  if (!sceneState.scene || !sceneState.mapper) {
+    return (
+      <div className="relative h-screen bg-background">
+        <SceneLoadingOverlay />
+      </div>
+    )
+  }
 
   return (
-    <div className="flex h-screen min-h-0 flex-col bg-background">
-      {errorMessage ? (
-        <div className="fixed right-6 top-20 z-50 flex max-w-sm items-start gap-3 rounded-2xl border border-danger/20 bg-danger-soft p-4 text-sm font-medium text-danger shadow-card">
-          <AlertCircle size={18} className="mt-0.5 shrink-0" />
-          <span>{errorMessage}</span>
+    <div className="flex h-screen min-h-0 flex-col bg-background text-slate-900">
+      <header className="flex h-16 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-4 shadow-sm">
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-primary text-white">
+            <Boxes size={20} />
+          </div>
+          <div>
+            <h1 className="text-base font-bold text-slate-950">DTWO Simulation</h1>
+            <p className="text-xs text-slate-500">Backend scene model, wave deltas, live warehouse state</p>
+          </div>
         </div>
-      ) : null}
+        <div className="hidden items-center gap-2 lg:flex">
+          <span className="rounded-full bg-primary-soft px-3 py-1.5 text-xs font-bold text-primary">
+            Wave {sceneState.selectedWaveId}
+          </span>
+          <span className="rounded-full bg-slate-100 px-3 py-1.5 text-xs font-bold text-slate-600">
+            Z{sceneState.selectedLevel}.0 {sceneState.showAllLevels ? '+ all levels' : ''}
+          </span>
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-3 py-1.5 text-xs font-bold text-slate-600">
+            {sceneState.socketStatus === 'open' ? <Wifi size={14} /> : <WifiOff size={14} />}
+            {sceneState.socketStatus}
+          </span>
+          <span className="rounded-full bg-success-soft px-3 py-1.5 text-xs font-bold text-success">
+            {isRunning ? 'Running' : 'Paused'} · {formatSeconds(simulationSeconds)}
+          </span>
+          <button
+            type="button"
+            onClick={() => setIsRunning((value) => !value)}
+            className="inline-flex items-center gap-2 rounded-xl bg-primary px-3 py-2 text-xs font-bold text-white"
+          >
+            {isRunning ? <Pause size={15} /> : <Play size={15} />}
+            {isRunning ? 'Pause' : 'Start'}
+          </button>
+        </div>
+      </header>
 
-      <SimulationTopbar
-        layout={layout}
-        strategy={strategy}
-        dataset={dataset}
-        isRunning={isRunning}
-        simulationTime={simulationTime}
-        speed={speed}
-        onLayoutChange={setLayout}
-        onStrategyChange={setStrategy}
-        onDatasetChange={setDataset}
-        onSpeedChange={setSpeed}
-        onRunningChange={setIsRunning}
-      />
-
-      <WarehouseCanvasHero
-        cells={cells}
-        waypoints={waypoints}
-        selectedCellId={selectedCellId}
-        selectedObject={selectedObject}
-        pickers={pickerAgents}
-        layers={layers}
-        layout={layout}
-        bounds={bounds}
-        isLoading={isLayoutLoading}
-        isRunning={isRunning}
-        onSelectCell={(cell) => {
-          setSelectedCellId(cell.id)
-          setIsDrawerOpen(true)
-        }}
-        onSelectPicker={(picker) => {
-          setSelectedCellId(null)
-          setSelectedObject({ type: 'picker', item: picker })
-          setIsDrawerOpen(true)
+      <WarehouseCanvas
+        scene={sceneState.scene}
+        mapper={sceneState.mapper}
+        layers={sceneState.layers}
+        selectedLevel={sceneState.selectedLevel}
+        showAllLevels={sceneState.showAllLevels}
+        selectedCellId={sceneState.selectedCellId}
+        dynamicCellStatusById={sceneState.dynamicCellStatusById}
+        pickersByOperatorCode={sceneState.pickersByOperatorCode}
+        congestionByAisleLabel={sceneState.congestionByAisleLabel}
+        isPaused={!isRunning}
+        onSelectCell={(cellId) => {
+          sceneState.setSelectedCellId(cellId)
+          setDrawerOpen(true)
         }}
       >
-        <FloatingSimulationControls
-          layout={layout}
-          strategy={strategy}
-          speed={speed}
-          searchTerm={searchTerm}
-          layers={layers}
-          matchingCells={matchingCells}
-          matchingPickers={matchingPickers}
-          selectedCellId={selectedCellId}
-          onLayoutChange={setLayout}
-          onStrategyChange={setStrategy}
-          onSpeedChange={setSpeed}
-          onSearchTermChange={setSearchTerm}
-          onLayersChange={setLayers}
-          onCellSelect={(cellId) => {
-            setSelectedCellId(cellId)
-            setIsDrawerOpen(true)
-          }}
-          onPickerSelect={(picker) => {
-            setSelectedCellId(null)
-            setSelectedObject({ type: 'picker', item: picker })
-            setIsDrawerOpen(true)
-          }}
-        />
+        {sceneState.sceneLoading ? <SceneLoadingOverlay /> : null}
 
-        <FloatingMetricsPanel onOpenDetails={() => setIsDrawerOpen(true)} />
-        <SelectedObjectDrawer
-          open={isDrawerOpen}
-          selectedObject={selectedObject}
-          isLoading={isDetailLoading}
-          onClose={() => setIsDrawerOpen(false)}
-        />
-        <BottomSimulationTimeline />
-      </WarehouseCanvasHero>
+        <div className="absolute left-4 top-4 z-20 w-[300px] space-y-4 rounded-2xl border border-slate-200 bg-white/95 p-4 shadow-card backdrop-blur">
+          <WaveSelector selectedWaveId={sceneState.selectedWaveId} onWaveChange={sceneState.setSelectedWaveId} />
+          <LevelSelector
+            selectedLevel={sceneState.selectedLevel}
+            showAllLevels={sceneState.showAllLevels}
+            onLevelChange={(level: WarehouseLevel) => sceneState.setSelectedLevel(level)}
+            onShowAllLevelsChange={sceneState.setShowAllLevels}
+          />
+          <LayerControls layers={sceneState.layers} onChange={sceneState.setLayers} />
+          <label className="block space-y-1.5 text-xs font-bold uppercase tracking-wide text-slate-500">
+            Search cell
+            <input
+              value={searchTerm}
+              onChange={(event) => setSearchTerm(event.target.value)}
+              placeholder="Cell ID"
+              className="h-10 w-full rounded-xl border border-slate-200 px-3 text-sm font-semibold normal-case tracking-normal text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary-soft"
+            />
+          </label>
+          {cellMatches.length > 0 ? (
+            <div className="max-h-36 space-y-1 overflow-auto">
+              {cellMatches.map((cell) => (
+                <button
+                  key={cell.id}
+                  type="button"
+                  onClick={() => {
+                    sceneState.setSelectedCellId(cell.id)
+                    setDrawerOpen(true)
+                  }}
+                  className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <span>{cell.id}</span>
+                  <span className={`rounded-full px-2 py-0.5 ${statusClass(String(cell.status))}`}>{String(cell.status)}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="absolute bottom-4 left-4 z-20 w-[320px] rounded-2xl border border-slate-200 bg-white/95 p-4 shadow-card backdrop-blur">
+          <CongestionLegend />
+          <div className="mt-4 h-2 overflow-hidden rounded-full bg-slate-100">
+            <div className="h-full w-2/3 rounded-full bg-primary" />
+          </div>
+          <p className="mt-2 text-xs font-semibold text-slate-500">Wave release progress</p>
+        </div>
+
+        <div className="absolute right-4 top-20 z-20 w-[320px] space-y-4">
+          <SimulationStatusPanel
+            socketStatus={sceneState.socketStatus}
+            totalCells={sceneState.metrics.totalCells}
+            occupied={sceneState.metrics.occupied}
+            empty={sceneState.metrics.empty}
+            waveLoading={sceneState.waveLoading}
+            waveError={sceneState.waveError}
+          />
+          <div className="rounded-2xl border border-slate-200 bg-white/95 p-4 shadow-card">
+            <div className="mb-3 flex items-center justify-between">
+              <p className="text-sm font-bold text-slate-900">Selected Object</p>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(true)}
+                className="text-xs font-bold text-primary"
+              >
+                Details
+              </button>
+            </div>
+            {selectedCell ? (
+              <div className="space-y-2 text-sm">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-slate-900">{selectedCell.id}</span>
+                  <span className={`rounded-full px-2 py-0.5 text-xs font-bold ${statusClass(String(selectedCell.status))}`}>
+                    {String(selectedCell.status)}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500">
+                  Z{selectedCell.level}.0 · {selectedCell.cell.zone ?? selectedCell.cell.aisle_id ?? 'Backend metadata pending'}
+                </p>
+              </div>
+            ) : (
+              <p className="text-sm text-slate-600">Click an item box to inspect its backend cell.</p>
+            )}
+          </div>
+          <div className="rounded-2xl border border-slate-200 bg-white/95 p-4 shadow-card">
+            <div className="mb-2 flex items-center gap-2 text-sm font-bold text-slate-900">
+              <Activity size={16} className="text-warning" />
+              Active alerts
+            </div>
+            <div className="space-y-2 text-xs font-semibold text-slate-600">
+              <p className="rounded-xl bg-warning-soft px-3 py-2 text-warning">Monitor aisle congestion deltas from websocket.</p>
+              <p className="rounded-xl bg-slate-50 px-3 py-2">Static scene remains cached while live state changes.</p>
+            </div>
+          </div>
+        </div>
+
+        <SelectedCellDrawer cell={selectedCell} open={drawerOpen} onClose={() => setDrawerOpen(false)} />
+      </WarehouseCanvas>
     </div>
   )
 }
