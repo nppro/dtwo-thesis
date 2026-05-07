@@ -256,6 +256,19 @@ class WarehouseCellsResponse(BaseModel):
     waypoints: list[NavWaypointSchema]
 
 
+class WarehouseLayoutItem(BaseModel):
+    """One entry in the layout catalogue — used to populate the frontend selectbox."""
+    z_level: int
+    label: str           # human-readable, e.g. "Level 1 — Ground"
+    height_cm: float     # vertical position of this level in the 3D scene
+    n_cells: int         # total shelf cells on this level
+
+
+class WarehouseLayoutsResponse(BaseModel):
+    """GET /warehouse/layouts — available layouts for the selectbox."""
+    layouts: list[WarehouseLayoutItem]
+
+
 class WarehouseLevelCellsResponse(BaseModel):
     """
     GET /api/warehouse/cells/{z_level} — shelf cells for a single vertical level.
@@ -266,6 +279,143 @@ class WarehouseLevelCellsResponse(BaseModel):
     cells: list[ShelfCellSchema]
     meta: CellsMetaSchema
     waypoints: list[NavWaypointSchema]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 3c. 3D Scene schemas (added S16)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class SceneBounds(BaseModel):
+    """Authoritative warehouse coordinate bounds in cm."""
+    x_min: float          # 86.0
+    x_max: float          # 666.0
+    y_min: float          # 0.0
+    y_max: float          # 1440.0
+    z_min: float          # 0.0    (ground level)
+    z_max: float          # 115.0  (top shelf + shelf height)
+    center_x: float       # 376.0
+    center_y: float       # 720.0
+
+
+class SceneCamera(BaseModel):
+    """Suggested initial Three.js camera configuration."""
+    position: tuple[float, float, float]   # [cx, depth*0.8, depth*1.1]
+    target:   tuple[float, float, float]   # [cx, 0.0, cy]
+    fov:  float                            # 45.0
+    near: float                            # 1.0
+    far:  float                            # 5000.0
+
+
+class SceneCellItem(BaseModel):
+    """
+    One shelf cell with pre-computed centre position and size.
+    Ready to pass directly to THREE.InstancedMesh.
+    """
+    loc_id: str | None   # matched original_location if available, else None
+    cx:     float        # centre x (cm)
+    cy:     float        # centre y / depth (cm)
+    cz:     float        # height above floor (cm) — maps to Three.js y
+    width:  float        # x size (cm)
+    depth:  float        # y size (cm)
+    height: float        # z size — always 25.0 cm (shelf_height_cm)
+
+
+class SceneShelfRow(BaseModel):
+    """
+    Bounding box of one shelf row = all locations in (aisle, z_level).
+    Used for wireframe shelf-frame rendering.
+    """
+    aisle_id:    str
+    zone:        str
+    z_level:     int
+    x_min:       float
+    x_max:       float
+    y_min:       float
+    y_max:       float
+    height_cm:   float    # vertical position of this level
+    n_locations: int
+
+
+class SceneCorridorWaypoint(BaseModel):
+    label: str
+    x:     float
+    y:     float
+
+
+class SceneCorridor(BaseModel):
+    """
+    One corridor spine (LC / CC / RC).
+    Waypoints are ordered by y_cm — connect consecutively for Three.js lines.
+    """
+    corridor_id: str                          # "LC" | "CC" | "RC"
+    label:       str                          # "Left Corridor" etc.
+    x_approx:    float                        # representative x for the spine
+    waypoints:   list[SceneCorridorWaypoint]
+
+
+class SceneAisleSegment(BaseModel):
+    """One aisle segment — either from aisle_segments table or derived."""
+    label:    str
+    x_start:  float
+    y_start:  float
+    x_end:    float
+    y_end:    float
+    capacity: int    # 1 = narrow aisle (single-picker)
+
+
+class WarehouseSceneResponse(BaseModel):
+    """
+    GET /api/warehouse/scene — complete static Layer 1 geometry.
+    Single call at app startup. Cache-Control: public, max-age=3600.
+    All coordinates in cm. Frontend owns Three.js unit mapping.
+    """
+    bounds:         SceneBounds
+    camera:         SceneCamera
+    shelf_rows:     list[SceneShelfRow]            # grouped by (aisle, z_level)
+    cells:          dict[str, list[SceneCellItem]] # keyed "1"–"4"
+    corridors:      list[SceneCorridor]            # LC / CC / RC
+    aisle_segments: list[SceneAisleSegment]
+
+
+# ── Layer 2 dynamic schemas ──────────────────────────────────────────────────
+
+class CellStatusItem(BaseModel):
+    loc_id:  str
+    x:       float
+    y:       float
+    z_level: int
+    status:  str    # "occupied" | "empty"
+
+
+class WaveStatusResponse(BaseModel):
+    """GET /api/warehouse/scene/status?wave_id={id}"""
+    wave_id:     int
+    total_cells: int
+    occupied:    int
+    empty:       int
+    cells:       list[CellStatusItem]
+
+
+# ── WebSocket message schemas ────────────────────────────────────────────────
+
+class WsCellUpdate(BaseModel):
+    type:    str = "cell_update"
+    wave_id: int
+    updates: list[dict]   # [{"loc_id": str, "status": str}]
+
+
+class WsPickerPosition(BaseModel):
+    type:          str = "picker_position"
+    operator_code: str
+    x:             float
+    y:             float
+    z_level:       int
+
+
+class WsCongestionUpdate(BaseModel):
+    type:             str = "congestion_update"
+    aisle_label:      str
+    congestion_index: float
 
 
 # ══════════════════════════════════════════════════════════════════════════════

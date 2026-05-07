@@ -88,6 +88,8 @@ services:
   frontend:
     image: node:20-alpine
     working_dir: /app
+    environment:
+      VITE_API_PROXY_TARGET: http://api:8000
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
     volumes:
