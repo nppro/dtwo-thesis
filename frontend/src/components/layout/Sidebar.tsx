@@ -22,6 +22,7 @@ interface SidebarItem {
 interface SidebarProps {
   activeView: AppView
   onNavigate: (view: AppView) => void
+  collapsed?: boolean
 }
 
 const primaryItems: SidebarItem[] = [
@@ -51,11 +52,13 @@ function NavButton({
   isActive,
   onNavigate,
   compact = false,
+  collapsed = false,
 }: {
   item: SidebarItem
   isActive: boolean
   onNavigate: (view: AppView) => void
   compact?: boolean
+  collapsed?: boolean
 }): ReactElement {
   const Icon = item.icon
 
@@ -63,8 +66,10 @@ function NavButton({
     <button
       type="button"
       onClick={() => onNavigate(item.id)}
+      title={collapsed ? item.label : undefined}
       className={[
         'flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm transition',
+        collapsed ? 'justify-center px-0' : '',
         compact ? 'py-1.5 text-xs' : '',
         isActive
           ? 'bg-primary-soft font-semibold text-primary'
@@ -72,7 +77,7 @@ function NavButton({
       ].join(' ')}
     >
       <Icon size={16} className="shrink-0" />
-      <span className="truncate">{item.label}</span>
+      <span className={collapsed ? 'hidden' : 'truncate'}>{item.label}</span>
     </button>
   )
 }
@@ -80,14 +85,20 @@ function NavButton({
 export default function Sidebar({
   activeView,
   onNavigate,
+  collapsed = false,
 }: SidebarProps): ReactElement {
   return (
-    <aside className="hidden w-[260px] shrink-0 border-r border-card-border bg-card px-4 py-5 lg:flex lg:flex-col">
-      <div className="mb-8 flex items-center gap-3 px-2">
+    <aside
+      className={[
+        'hidden shrink-0 border-r border-card-border bg-card py-5 lg:flex lg:flex-col',
+        collapsed ? 'w-16 px-2' : 'w-[260px] px-4',
+      ].join(' ')}
+    >
+      <div className={['mb-8 flex items-center gap-3 px-2', collapsed ? 'justify-center' : ''].join(' ')}>
         <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary text-sm font-bold text-white">
           DT
         </div>
-        <div>
+        <div className={collapsed ? 'hidden' : ''}>
           <div className="text-base font-bold tracking-normal">DTWO</div>
           <div className="text-xs text-muted">Warehouse Optimization</div>
         </div>
@@ -101,11 +112,12 @@ export default function Sidebar({
               item={item}
               isActive={activeView === item.id}
               onNavigate={onNavigate}
+              collapsed={collapsed}
             />
           ))}
         </div>
 
-        <div>
+        <div className={collapsed ? 'hidden' : ''}>
           <button
             type="button"
             onClick={() => onNavigate('research')}
@@ -138,6 +150,7 @@ export default function Sidebar({
               item={item}
               isActive={activeView === item.id}
               onNavigate={onNavigate}
+              collapsed={collapsed}
             />
           ))}
         </div>

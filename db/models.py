@@ -492,3 +492,32 @@ class NavigationWaypoint(Base):
 
     def __repr__(self) -> str:
         return f"<NavWaypoint {self.label} ({self.x_cm},{self.y_cm})>"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# MODEL 14 — ShelfCell
+# Populated once by scripts/ingest.py PASS 6 from Layout_Z{1-4}.0.svg files.
+# Stores bounding boxes of all 2,292 shelf cells across 4 vertical levels.
+# Used by GET /api/warehouse/cells for Three.js 3D rendering.
+# ──────────────────────────────────────────────────────────────────────────────
+
+class ShelfCell(Base):
+    __tablename__ = "shelf_cells"
+
+    id:       Mapped[int]   = mapped_column(Integer, primary_key=True, autoincrement=True)
+    z_level:  Mapped[int]   = mapped_column(Integer, nullable=False)   # 1 | 2 | 3 | 4
+    x1_cm:    Mapped[float] = mapped_column(Float,   nullable=False)   # left edge
+    y1_cm:    Mapped[float] = mapped_column(Float,   nullable=False)   # front edge
+    x2_cm:    Mapped[float] = mapped_column(Float,   nullable=False)   # right edge
+    y2_cm:    Mapped[float] = mapped_column(Float,   nullable=False)   # back edge
+
+    __table_args__ = (
+        UniqueConstraint("z_level", "x1_cm", "y1_cm", name="uq_shelf_cell_position"),
+        Index("ix_shelf_cells_z_level", "z_level"),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<ShelfCell z={self.z_level} "
+            f"x=[{self.x1_cm},{self.x2_cm}] y=[{self.y1_cm},{self.y2_cm}]>"
+        )

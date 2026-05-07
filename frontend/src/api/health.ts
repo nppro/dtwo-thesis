@@ -1,4 +1,5 @@
 import type { ServiceHealth, ServicesHealthResponse } from "../types/health";
+import { EnvConfig } from "../config/env";
 
 interface ApiServiceHealth {
   name?: unknown;
@@ -30,7 +31,7 @@ const serviceStatuses = new Set<ServiceHealth["status"]>([
  * Called by React Query in Dashboard.tsx every 10 seconds.
  */
 export async function fetchServices(): Promise<ServicesHealthResponse> {
-  const res = await fetch("http://localhost:8000/api/health/services");
+  const res = await fetch(`${EnvConfig.apiBaseUrl}/health/services`);
 
   if (!res.ok) {
     throw new Error(`API returned ${res.status}`);

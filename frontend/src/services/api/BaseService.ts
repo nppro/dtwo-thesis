@@ -20,7 +20,6 @@ export abstract class BaseService implements IHttpClient {
       timeout: EnvConfig.appTimeout,
       headers: {
         Accept: "application/json",
-        "Content-Type": "application/json",
       },
     });
 

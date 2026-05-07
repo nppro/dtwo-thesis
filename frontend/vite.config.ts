@@ -2,6 +2,10 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
+declare const process: {
+  env: Record<string, string | undefined>
+}
+
 export default defineConfig({
   plugins: [
     react(),
@@ -12,9 +16,8 @@ export default defineConfig({
     port: 3000,
     proxy: {
       '/api': {
-        target: 'http://api:8000',
+        target: process.env.VITE_API_PROXY_TARGET ?? 'http://localhost:8000',
         changeOrigin: true,
-        rewrite: (path: string): string => path.replace(/^\/api/, ''),
       }
     }
   }

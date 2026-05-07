@@ -25,12 +25,16 @@ export default function AppShell({
     return () => window.clearInterval(intervalId)
   }, [])
 
+  const isSimulation = activeView === 'simulation'
+
   return (
     <div className="flex min-h-full bg-background text-foreground">
-      <Sidebar activeView={activeView} onNavigate={onNavigate} />
+      <Sidebar activeView={activeView} onNavigate={onNavigate} collapsed={isSimulation} />
       <div className="flex min-w-0 flex-1 flex-col">
-        <Topbar isRunning={isRunning} tick={tick} />
-        <main className="flex-1 px-4 py-6 md:px-6 lg:px-8">{children}</main>
+        {isSimulation ? null : <Topbar isRunning={isRunning} tick={tick} />}
+        <main className={isSimulation ? 'flex-1 overflow-hidden' : 'flex-1 px-4 py-6 md:px-6 lg:px-8'}>
+          {children}
+        </main>
       </div>
     </div>
   )
