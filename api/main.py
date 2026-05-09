@@ -70,7 +70,6 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning(f"GBT predictor unavailable at startup: {exc}")
         app.state.predictor = None
-
     yield
 
     # ── Shutdown ───────────────────────────────────────────────────────────────
@@ -105,12 +104,13 @@ app.add_middleware(
 )
 
 # ── Routers ────────────────────────────────────────────────────────────────────
-from api.routes import health, optimizer, simulation, warehouse  # noqa: E402
+from api.routes import health, optimizer, simulation, warehouse, ws  # noqa: E402
 
 app.include_router(health.router,     prefix="/api/health",     tags=["health"])
 app.include_router(simulation.router, prefix="/api/simulation", tags=["simulation"])
 app.include_router(optimizer.router,  prefix="/api/optimizer",  tags=["optimizer"])
 app.include_router(warehouse.router,  prefix="/api/warehouse",  tags=["warehouse"])
+app.include_router(ws.router,         prefix="/ws",             tags=["websocket"])
 
 
 # ── Root redirect hint ─────────────────────────────────────────────────────────

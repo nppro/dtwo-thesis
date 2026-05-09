@@ -221,6 +221,165 @@ class WarehouseHeatmapResponse(BaseModel):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# 3b. 3D Warehouse / layout schemas (3D simulation phase)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class WarehouseDimensions(BaseModel):
+    x_min: float
+    x_max: float
+    y_min: float
+    y_max: float
+    height_cm: float
+    unit: str = "cm"
+
+
+class CorridorDescriptor(BaseModel):
+    label: str           # "LC" | "CC" | "RC"
+    x_cm: float
+    y_start_cm: float
+    y_end_cm: float
+    width_cm: float
+
+
+class WaypointDescriptor(BaseModel):
+    label: str           # "LC-01"
+    x_cm: float
+    y_cm: float
+    corridor: str
+    rack_rows_below_y: float | None = None   # Y of rack row south of this waypoint
+    rack_rows_above_y: float | None = None   # Y of rack row north of this waypoint
+
+
+class ZoneDescriptor(BaseModel):
+    zone_key: str
+    display_name: str
+    x_min_cm: float
+    x_max_cm: float
+    y_min_cm: float
+    y_max_cm: float
+    display_color: str
+
+
+class RackDescriptor(BaseModel):
+    rack_id: str
+    front_label: str
+    back_label: str
+    x_center_cm: float
+    y_front_cm: float
+    y_back_cm: float
+    y_center_cm: float
+    x_span_cm: float
+    depth_cm: float
+    height_cm: float
+    shelf_count: int
+    block: str
+    zone_key: str | None
+
+
+class WarehouseLayoutResponse(BaseModel):
+    """GET /warehouse/layout — full static 3D scene descriptor."""
+    dimensions: WarehouseDimensions
+    corridors: list[CorridorDescriptor]
+    waypoints: list[WaypointDescriptor]
+    zones: list[ZoneDescriptor]
+    racks: list[RackDescriptor]
+    aisle_count: int
+    storage_location_count: int
+
+
+class CongestionSegment(BaseModel):
+    segment_label: str
+    x_start_cm: float
+    y_start_cm: float
+    x_end_cm: float
+    y_end_cm: float
+    occupancy: int
+    blocking_probability: float
+    was_blocked: bool
+    heat_level: str    # "low" | "medium" | "high"
+
+
+class CongestionLiveResponse(BaseModel):
+    """GET /warehouse/congestion/live — latest congestion state for all aisle segments."""
+    run_uuid: str
+    sim_time_s: float
+    segments: list[CongestionSegment]
+
+
+class CongestionHistoryPoint(BaseModel):
+    sim_time_s: float
+    occupancy: int
+    blocking_probability: float
+
+
+class CongestionHistoryResponse(BaseModel):
+    """GET /warehouse/congestion/history — time-series for one aisle segment."""
+    segment_label: str
+    history: list[CongestionHistoryPoint]
+
+
+class SimulationRunListItem(BaseModel):
+    """One item in GET /simulation/runs list."""
+    run_uuid: str
+    rq_tag: str
+    condition_label: str | None
+    status: str
+    started_at: str | None
+    finished_at: str | None
+    fulfillment_time_s: float | None
+    congestion_index: float | None
+    replication_index: int
+    dataset: str
+
+
+class SimulationRunListResponse(BaseModel):
+    """GET /simulation/runs."""
+    runs: list[SimulationRunListItem]
+
+
+class RunMetricsResponse(BaseModel):
+    """GET /simulation/runs/{run_uuid}/metrics — 6-metric dict."""
+    fulfillment_time_s: float | None
+    travel_distance_cm: float | None
+    congestion_index: float | None
+    labor_utilization: float | None
+    throughput_lines_per_hour: float | None
+    wave_balance_score: float | None
+
+
+class PickerWaypoint(BaseModel):
+    order: int
+    x_cm: float
+    y_cm: float
+    z_cm: float
+    sim_time_s: float
+    event_type: str | None
+
+
+class PickerRouteResponse(BaseModel):
+    """GET /warehouse/routes/{run_uuid}/{operator_id}."""
+    operator_id: int
+    waypoints: list[PickerWaypoint]
+
+
+class StorageLocationResult(BaseModel):
+    label: str
+    x_cm: float
+    y_cm: float
+    z_level: int
+    zone: str | None
+    aisle: str | None
+    rack_id: str | None
+    x_span_cm: float | None
+    slot_width_cm: float | None
+
+
+class StorageLocationSearchResponse(BaseModel):
+    """GET /warehouse/storage_locations."""
+    results: list[StorageLocationResult]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # 4. Health schemas
 # ══════════════════════════════════════════════════════════════════════════════
 

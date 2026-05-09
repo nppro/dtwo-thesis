@@ -492,3 +492,107 @@ class NavigationWaypoint(Base):
 
     def __repr__(self) -> str:
         return f"<NavWaypoint {self.label} ({self.x_cm},{self.y_cm})>"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# MODEL 14 — WarehouseZone
+# 4 static zones that partition the warehouse floor for 3D visualisation.
+# Seeded once at startup by scripts/seed_3d_geometry.py.
+# All coordinates in centimetres.
+# ──────────────────────────────────────────────────────────────────────────────
+
+class WarehouseZone(Base):
+    __tablename__ = "warehouse_zones"
+
+    id:            Mapped[int]   = mapped_column(Integer, primary_key=True, autoincrement=True)
+    zone_key:      Mapped[str]   = mapped_column(String, unique=True, nullable=False)  # 'left_upper' etc.
+    display_name:  Mapped[str]   = mapped_column(String, nullable=False)
+    x_min_cm:      Mapped[float] = mapped_column(Float, nullable=False)
+    x_max_cm:      Mapped[float] = mapped_column(Float, nullable=False)
+    y_min_cm:      Mapped[float] = mapped_column(Float, nullable=False)
+    y_max_cm:      Mapped[float] = mapped_column(Float, nullable=False)
+    display_color: Mapped[str]   = mapped_column(String, nullable=False)  # hex e.g. '#3b82f6'
+
+    # Relationships
+    racks: Mapped[list["RackGeometry"]] = relationship(
+        "RackGeometry", back_populates="zone"
+    )
+
+    def __repr__(self) -> str:
+        return f"<WarehouseZone {self.zone_key}>"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# MODEL 15 — RackGeometry
+# One record = one back-to-back rack pair (front + back face, 32 cm structural frame).
+# Seeded from aisle_segments table by scripts/seed_3d_geometry.py.
+# ~150 paired records + any unpaired edge rows.
+# All coordinates in centimetres.
+# ──────────────────────────────────────────────────────────────────────────────
+
+class RackGeometry(Base):
+    __tablename__ = "rack_geometry"
+
+    id:           Mapped[int]         = mapped_column(Integer, primary_key=True, autoincrement=True)
+    rack_id:      Mapped[str]         = mapped_column(String, unique=True, nullable=False)  # 'rack_A-24_B-23_y0'
+    front_label:  Mapped[str]         = mapped_column(String, nullable=False)               # aisle_segment label, front face
+    back_label:   Mapped[str]         = mapped_column(String, nullable=False)               # aisle_segment label, back face
+    zone_key:     Mapped[str | None]  = mapped_column(
+        String, ForeignKey("warehouse_zones.zone_key"), nullable=True
+    )
+    x_center_cm:  Mapped[float]       = mapped_column(Float, nullable=False)   # X midpoint of rack group
+    y_front_cm:   Mapped[float]       = mapped_column(Float, nullable=False)   # Y of front rack row
+    y_back_cm:    Mapped[float]       = mapped_column(Float, nullable=False)   # Y of back rack row (= y_front + 32)
+    y_center_cm:  Mapped[float]       = mapped_column(Float, nullable=False)   # Midpoint = y_front + 16
+    x_span_cm:    Mapped[float]       = mapped_column(Float, nullable=False)   # X width ≈ 32 cm
+    depth_cm:     Mapped[float]       = mapped_column(Float, nullable=False, default=32.0)   # 32 cm paired; 16 cm single
+    height_cm:    Mapped[float]       = mapped_column(Float, nullable=False, default=400.0)  # 4 levels × 100 cm
+    shelf_count:  Mapped[int]         = mapped_column(Integer, nullable=False, default=4)
+    block:        Mapped[str]         = mapped_column(String, nullable=False)               # 'left' or 'right'
+
+    # Relationships
+    zone: Mapped["WarehouseZone | None"] = relationship(
+        "WarehouseZone", back_populates="racks"
+    )
+
+    def __repr__(self) -> str:
+        return f"<RackGeometry {self.rack_id} x={self.x_center_cm} y={self.y_front_cm}–{self.y_back_cm}>"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# MODEL 16 — PickerRoute
+# One row per picker movement waypoint during simulation.
+# Written by record_route_event() in warehouse_env.py during each sim run.
+# Read by GET /warehouse/routes/{run_uuid}/{operator_id} for route replay.
+# All coordinates in centimetres; z_cm=0 in corridors, z_level×100 at pick face.
+# ──────────────────────────────────────────────────────────────────────────────
+
+class PickerRoute(Base):
+    __tablename__ = "picker_routes"
+
+    id:                Mapped[int]         = mapped_column(Integer, primary_key=True, autoincrement=True)
+    simulation_run_id: Mapped[int]         = mapped_column(
+        Integer, ForeignKey("simulation_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    operator_id:       Mapped[int]         = mapped_column(
+        Integer, ForeignKey("operators.id"), nullable=False
+    )
+    waypoint_order:    Mapped[int]         = mapped_column(Integer, nullable=False)
+    x_cm:              Mapped[float]       = mapped_column(Float, nullable=False)
+    y_cm:              Mapped[float]       = mapped_column(Float, nullable=False)
+    z_cm:              Mapped[float]       = mapped_column(Float, nullable=False, default=0.0)  # 0=floor; z_level×100 at pick face
+    sim_time_s:        Mapped[float]       = mapped_column(Float, nullable=False)  # SimPy env.now
+    event_type:        Mapped[str | None]  = mapped_column(String, nullable=True)  # 'depart'|'arrive'|'pick'|'blocked'|'resume'
+
+    __table_args__ = (
+        Index(
+            "ix_picker_routes_run_op_order",
+            "simulation_run_id", "operator_id", "waypoint_order",
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<PickerRoute run={self.simulation_run_id} op={self.operator_id} "
+            f"#{self.waypoint_order} {self.event_type} t={self.sim_time_s:.1f}s>"
+        )

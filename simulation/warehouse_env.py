@@ -169,8 +169,17 @@ def run_wave_simulation(
     # Collect results (appended by picker_process coroutines)
     pick_events_to_insert: list[dict]      = []
     congestion_logs_to_insert: list[dict]  = []
+    picker_routes_to_insert: list[dict]    = []   # PickerRoute rows for 3D route replay
     picker_finish_times: list[float]       = []
     picker_stats: list[dict]               = []  # {finish_time, n_picks, pick_time_s}
+
+    # Per-picker waypoint counter — shared via closure (mutable dict)
+    _route_order: dict[int, int] = {}   # operator_id → next waypoint_order
+
+    def _next_order(op_id: int) -> int:
+        """Return the next waypoint_order for this operator and increment."""
+        _route_order[op_id] = _route_order.get(op_id, 0) + 1
+        return _route_order[op_id]
 
     def picker_process(
         batch: Batch,
@@ -282,6 +291,22 @@ def run_wave_simulation(
                 if aisle_res is not None else 0
             )
 
+            # ── Route event: DEPART (record departure from current position) ────
+            # Capture x,y of the current node (corridor waypoint or DEPOT).
+            # z_cm = 0 (ground floor — picker is in the corridor at this point).
+            if simulation_run_id is not None:
+                dep_node_data = G.nodes.get(current_node, {})
+                picker_routes_to_insert.append({
+                    "simulation_run_id": simulation_run_id,
+                    "operator_id":       operator_id,
+                    "waypoint_order":    _next_order(operator_id),
+                    "x_cm":              float(dep_node_data.get("x_cm", dep_node_data.get("x", 0.0))),
+                    "y_cm":              float(dep_node_data.get("y_cm", dep_node_data.get("y", 0.0))),
+                    "z_cm":              0.0,
+                    "sim_time_s":        float(env.now),
+                    "event_type":        "depart",
+                })
+
             # ── Stage 2: Transit (aisle state evolves freely) ────────────────────
             # No resource held during travel.  Concurrent pickers enter and
             # leave the target aisle independently over these travel_secs.
@@ -300,9 +325,35 @@ def run_wave_simulation(
                 result = yield req | env.timeout(0)
 
                 if req not in result:
-                    # Aisle still occupied on arrival — wait at corridor entrance
+                    # Aisle still occupied on arrival — wait at corridor entrance.
+                    # Route event: BLOCKED (picker waits outside aisle face)
                     was_blocked = True
+                    if simulation_run_id is not None:
+                        arr_node_data = G.nodes.get(loc_code, {})
+                        picker_routes_to_insert.append({
+                            "simulation_run_id": simulation_run_id,
+                            "operator_id":       operator_id,
+                            "waypoint_order":    _next_order(operator_id),
+                            "x_cm":              float(arr_node_data.get("x_cm", arr_node_data.get("x", 0.0))),
+                            "y_cm":              float(arr_node_data.get("y_cm", arr_node_data.get("y", 0.0))),
+                            "z_cm":              0.0,   # waiting at ground level in corridor
+                            "sim_time_s":        float(env.now),
+                            "event_type":        "blocked",
+                        })
                     yield req
+                    # Route event: RESUME (aisle cleared, picker enters)
+                    if simulation_run_id is not None:
+                        arr_node_data = G.nodes.get(loc_code, {})
+                        picker_routes_to_insert.append({
+                            "simulation_run_id": simulation_run_id,
+                            "operator_id":       operator_id,
+                            "waypoint_order":    _next_order(operator_id),
+                            "x_cm":              float(arr_node_data.get("x_cm", arr_node_data.get("x", 0.0))),
+                            "y_cm":              float(arr_node_data.get("y_cm", arr_node_data.get("y", 0.0))),
+                            "z_cm":              0.0,
+                            "sim_time_s":        float(env.now),
+                            "event_type":        "resume",
+                        })
 
                 blocked_duration: float = env.now - block_start
 
@@ -322,6 +373,24 @@ def run_wave_simulation(
                         "was_blocked":          was_blocked,             # arrival outcome
                     })
 
+                # Route event: ARRIVE at storage location face
+                # z_cm = z_level × 100 (shelf height in cm); z_level from loc_code suffix
+                if simulation_run_id is not None:
+                    arr_node_data = G.nodes.get(loc_code, {})
+                    # Extract z_level from node data (stored as z_cm = shelf level 1–4)
+                    raw_z = float(arr_node_data.get("z_cm", arr_node_data.get("z", 1.0)))
+                    z_height = raw_z * 100.0 if raw_z <= 4 else raw_z  # normalise level→cm
+                    picker_routes_to_insert.append({
+                        "simulation_run_id": simulation_run_id,
+                        "operator_id":       operator_id,
+                        "waypoint_order":    _next_order(operator_id),
+                        "x_cm":              float(arr_node_data.get("x_cm", arr_node_data.get("x", 0.0))),
+                        "y_cm":              float(arr_node_data.get("y_cm", arr_node_data.get("y", 0.0))),
+                        "z_cm":              z_height,
+                        "sim_time_s":        float(env.now),
+                        "event_type":        "arrive",
+                    })
+
                 # Perform pick while holding the aisle resource.
                 # Pick time is drawn from a truncated Gaussian each call so
                 # that different replication seeds (set by the caller via
@@ -334,6 +403,23 @@ def run_wave_simulation(
                     max(PICK_TIME_MIN_S, random.gauss(BASE_PICK_TIME_S, PICK_TIME_STD_S)),
                 )
                 yield env.timeout(pick_time_s)
+
+                # Route event: PICK (item retrieved from shelf)
+                if simulation_run_id is not None:
+                    arr_node_data = G.nodes.get(loc_code, {})
+                    raw_z = float(arr_node_data.get("z_cm", arr_node_data.get("z", 1.0)))
+                    z_height = raw_z * 100.0 if raw_z <= 4 else raw_z
+                    picker_routes_to_insert.append({
+                        "simulation_run_id": simulation_run_id,
+                        "operator_id":       operator_id,
+                        "waypoint_order":    _next_order(operator_id),
+                        "x_cm":              float(arr_node_data.get("x_cm", arr_node_data.get("x", 0.0))),
+                        "y_cm":              float(arr_node_data.get("y_cm", arr_node_data.get("y", 0.0))),
+                        "z_cm":              z_height,
+                        "sim_time_s":        float(env.now),
+                        "event_type":        "pick",
+                    })
+
                 aisle_res.release(req)
             else:
                 # Aisle not in segment map (corridor / unmapped) — free passage
@@ -414,6 +500,15 @@ def run_wave_simulation(
         stmt = pg_insert(CongestionLog.__table__).values(
             congestion_logs_to_insert
         )
+        session.execute(stmt)
+
+    # ── Bulk-write PickerRoutes (3D route replay) ─────────────
+    if picker_routes_to_insert:
+        from db.models import PickerRoute
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        stmt = pg_insert(PickerRoute.__table__).values(picker_routes_to_insert)
+        stmt = stmt.on_conflict_do_nothing()
         session.execute(stmt)
 
     session.flush()

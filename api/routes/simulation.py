@@ -1,9 +1,14 @@
 """
-DTWO API — Simulation Routes (S10)
-=====================================
-POST /simulation/run                  — trigger a simulation (HTTP 202, non-blocking)
-GET  /simulation/{run_id}/results     — full results (blocks until complete or returns partial)
-GET  /simulation/{run_id}/metrics     — lightweight metrics poll
+DTWO API — Simulation Routes (S10 + 3D simulation phase)
+===========================================================
+Existing endpoints (DO NOT MODIFY):
+  POST /simulation/run                  — trigger a simulation (HTTP 202, non-blocking)
+  GET  /simulation/{run_id}/results     — full results (blocks until complete or returns partial)
+  GET  /simulation/{run_id}/metrics     — lightweight metrics poll (by integer run_id)
+
+New endpoints (3D simulation phase):
+  GET  /simulation/runs                 — paginated run list with joined metrics (C4)
+  GET  /simulation/runs/{run_uuid}/metrics — 6-metric dict by UUID (C5)
 
 Design constraints:
   - SimPy (run_wave_simulation / run_replications) is SYNCHRONOUS.
@@ -23,15 +28,18 @@ import logging
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from sqlalchemy import select, text
 
 from agents.batching import compute_aisle_features_snapshot
 from api.deps import AsyncDB, CachedGraph, CachedPredictor
 from api.schemas import (
     MetricSummary,
+    RunMetricsResponse,
     SimulationMetricsResponse,
     SimulationResultResponse,
+    SimulationRunListItem,
+    SimulationRunListResponse,
     SimulationRunRequest,
     SimulationRunResponse,
 )
@@ -385,4 +393,134 @@ async def get_simulation_metrics(
         run_id=run_row.id,
         status=run_row.status,
         metrics=metric_summaries,
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# C4 — GET /simulation/runs?limit=20&status=all
+# Paginated list of simulation runs with joined primary metrics.
+# Note: path /runs must be registered BEFORE /{run_id}/... to avoid shadowing.
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/runs", response_model=SimulationRunListResponse)
+async def list_simulation_runs(
+    db: AsyncDB,
+    limit: int = Query(default=20, ge=1, le=500, description="Max runs to return"),
+    status: str = Query(default="all", description="Filter by status: all | completed | running | failed | pending"),
+) -> SimulationRunListResponse:
+    """
+    Return a paginated list of simulation runs with joined metrics.
+
+    Joins simulation_metrics to pull fulfillment_time_s and congestion_index
+    for each completed run.  Ordered by started_at DESC (newest first).
+    """
+    # Build status filter clause
+    if status == "all":
+        status_clause = ""
+        params: dict = {"limit": limit}
+    else:
+        status_clause = "WHERE sr.status = :status"
+        params = {"limit": limit, "status": status}
+
+    result = await db.execute(
+        text(
+            f"""
+            SELECT
+                sr.run_uuid,
+                sr.rq_tag,
+                sr.condition_label,
+                sr.status,
+                sr.started_at,
+                sr.finished_at,
+                sr.replication_index,
+                sr.dataset,
+                ft.value  AS fulfillment_time_s,
+                ci.value  AS congestion_index
+            FROM simulation_runs sr
+            LEFT JOIN simulation_metrics ft ON ft.run_id = sr.id
+                AND ft.metric_name = 'fulfillment_time_s'
+            LEFT JOIN simulation_metrics ci ON ci.run_id = sr.id
+                AND ci.metric_name = 'congestion_index'
+            {status_clause}
+            ORDER BY sr.started_at DESC NULLS LAST
+            LIMIT :limit
+            """
+        ),
+        params,
+    )
+    rows = result.fetchall()
+
+    runs = [
+        SimulationRunListItem(
+            run_uuid=str(r[0]),
+            rq_tag=str(r[1]),
+            condition_label=str(r[2]) if r[2] else None,
+            status=str(r[3]),
+            started_at=r[4].isoformat() if r[4] else None,
+            finished_at=r[5].isoformat() if r[5] else None,
+            replication_index=int(r[6]),
+            dataset=str(r[7]),
+            fulfillment_time_s=float(r[8]) if r[8] is not None else None,
+            congestion_index=float(r[9]) if r[9] is not None else None,
+        )
+        for r in rows
+    ]
+
+    return SimulationRunListResponse(runs=runs)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# C5 — GET /simulation/runs/{run_uuid}/metrics
+# 6-metric dict for a specific run, accessed by UUID string.
+# Distinct from GET /{run_id}/metrics (int ID) — no route conflict in FastAPI
+# because {run_id} is typed as int and rejects UUID strings automatically.
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/runs/{run_uuid}/metrics", response_model=RunMetricsResponse)
+async def get_run_metrics_by_uuid(
+    run_uuid: str,
+    db: AsyncDB,
+) -> RunMetricsResponse:
+    """
+    Return the 6 primary metrics for a simulation run, identified by UUID.
+
+    Converts throughput from lines_per_min to lines_per_hour for the response.
+    Returns 404 if the run_uuid is not found.
+    """
+    result = await db.execute(
+        text(
+            """
+            SELECT sm.metric_name, sm.value
+            FROM simulation_metrics sm
+            JOIN simulation_runs sr ON sm.run_id = sr.id
+            WHERE sr.run_uuid = :uuid
+            """
+        ),
+        {"uuid": run_uuid},
+    )
+    rows = result.fetchall()
+
+    if not rows:
+        # Verify the run exists before returning empty metrics
+        run_check = await db.execute(
+            text("SELECT id FROM simulation_runs WHERE run_uuid = :uuid"),
+            {"uuid": run_uuid},
+        )
+        if run_check.scalar_one_or_none() is None:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=404, detail=f"run_uuid '{run_uuid}' not found")
+
+    metric_map: dict[str, float] = {str(r[0]): float(r[1]) for r in rows}
+
+    # Convert throughput: lines_per_min → lines_per_hour
+    tpm = metric_map.get("throughput_lines_per_min")
+    tph = (tpm * 60.0) if tpm is not None else None
+
+    return RunMetricsResponse(
+        fulfillment_time_s=metric_map.get("fulfillment_time_s"),
+        travel_distance_cm=metric_map.get("total_travel_cm"),
+        congestion_index=metric_map.get("congestion_index"),
+        labor_utilization=metric_map.get("labor_utilization"),
+        throughput_lines_per_hour=tph,
+        wave_balance_score=metric_map.get("wave_balance_score"),
     )
