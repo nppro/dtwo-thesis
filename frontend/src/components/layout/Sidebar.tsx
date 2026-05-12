@@ -22,6 +22,7 @@ interface SidebarItem {
 interface SidebarProps {
   activeView: AppView
   onNavigate: (view: AppView) => void
+  collapsed?: boolean
 }
 
 const primaryItems: SidebarItem[] = [
@@ -51,11 +52,13 @@ function NavButton({
   isActive,
   onNavigate,
   compact = false,
+  collapsed = false,
 }: {
   item: SidebarItem
   isActive: boolean
   onNavigate: (view: AppView) => void
   compact?: boolean
+  collapsed?: boolean
 }): ReactElement {
   const Icon = item.icon
 
@@ -63,16 +66,18 @@ function NavButton({
     <button
       type="button"
       onClick={() => onNavigate(item.id)}
+      title={collapsed ? item.label : undefined}
       className={[
-        'flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm transition',
-        compact ? 'py-1.5 text-xs' : '',
+        'flex w-full items-center rounded-lg text-left text-sm transition',
+        collapsed ? 'justify-center px-2 py-2' : 'gap-3 px-3 py-2',
+        compact && !collapsed ? 'py-1.5 text-xs' : '',
         isActive
           ? 'bg-primary-soft font-semibold text-primary'
           : 'text-slate-600 hover:bg-muted-soft hover:text-foreground',
       ].join(' ')}
     >
       <Icon size={16} className="shrink-0" />
-      <span className="truncate">{item.label}</span>
+      {!collapsed && <span className="truncate">{item.label}</span>}
     </button>
   )
 }
@@ -80,20 +85,26 @@ function NavButton({
 export default function Sidebar({
   activeView,
   onNavigate,
+  collapsed = false,
 }: SidebarProps): ReactElement {
   return (
-    <aside className="hidden w-[260px] shrink-0 border-r border-card-border bg-card px-4 py-5 lg:flex lg:flex-col">
-      <div className="mb-8 flex items-center gap-3 px-2">
-        <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary text-sm font-bold text-white">
+    <aside
+      className={[
+        'hidden shrink-0 border-r border-card-border bg-card py-5 transition-[width,padding] duration-200 lg:flex lg:flex-col',
+        collapsed ? 'w-[72px] px-3' : 'w-[260px] px-4',
+      ].join(' ')}
+    >
+      <div className={['mb-8 flex items-center gap-3 px-2', collapsed ? 'justify-center' : ''].join(' ')}>
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary text-sm font-bold text-white">
           DT
         </div>
-        <div>
+        {!collapsed && <div>
           <div className="text-base font-bold tracking-normal">DTWO</div>
           <div className="text-xs text-muted">Warehouse Optimization</div>
-        </div>
+        </div>}
       </div>
 
-      <nav className="flex flex-1 flex-col gap-6">
+      <nav className={['flex flex-1 flex-col', collapsed ? 'gap-3' : 'gap-6'].join(' ')}>
         <div className="space-y-1">
           {primaryItems.map((item) => (
             <NavButton
@@ -101,22 +112,25 @@ export default function Sidebar({
               item={item}
               isActive={activeView === item.id}
               onNavigate={onNavigate}
+              collapsed={collapsed}
             />
           ))}
         </div>
 
-        <div>
+        <div className={collapsed ? 'space-y-1 border-t border-card-border pt-3' : ''}>
           <button
             type="button"
             onClick={() => onNavigate('research')}
+            title={collapsed ? 'Research Results' : undefined}
             className={[
-              'mb-2 flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide',
+              'mb-2 flex w-full items-center rounded-lg text-left text-xs font-semibold uppercase tracking-wide',
+              collapsed ? 'justify-center px-2 py-2' : 'justify-between px-3 py-2',
               activeView === 'research'
                 ? 'bg-primary-soft text-primary'
                 : 'text-muted hover:bg-muted-soft',
             ].join(' ')}
           >
-            Research Results
+            {collapsed ? <BarChart3 size={16} /> : 'Research Results'}
           </button>
           <div className="space-y-1">
             {researchItems.map((item) => (
@@ -126,6 +140,7 @@ export default function Sidebar({
                 compact
                 isActive={activeView === item.id}
                 onNavigate={onNavigate}
+                collapsed={collapsed}
               />
             ))}
           </div>
@@ -138,6 +153,7 @@ export default function Sidebar({
               item={item}
               isActive={activeView === item.id}
               onNavigate={onNavigate}
+              collapsed={collapsed}
             />
           ))}
         </div>

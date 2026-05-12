@@ -17,15 +17,8 @@ export default function App(): ReactElement {
 
     if (activeView === 'simulation') {
       return (
-        <div className="mx-auto flex max-w-[1600px] flex-col gap-6">
-          <div>
-            <h1 className="dtwo-page-title">Simulation Dashboard</h1>
-            <p className="mt-2 max-w-3xl text-sm leading-6 text-muted">
-              Light-theme operational simulation surface prepared for the React
-              Three Fiber warehouse scene.
-            </p>
-          </div>
-          <SimulationPanel title="Live Warehouse Digital Twin" />
+        <div className="flex h-full min-h-0 flex-col">
+          <SimulationPanel focusMode />
         </div>
       )
     }

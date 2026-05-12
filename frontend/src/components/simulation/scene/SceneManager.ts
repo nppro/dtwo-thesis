@@ -50,6 +50,7 @@ export class SceneManager {
   private controls!: OrbitControls;
   private rafId: number | null = null;
   private bounds!: WarehouseBounds;
+  private layout!: WarehouseLayout;
 
   // Layers
   private corridorLayer!: CorridorLayer;
@@ -79,6 +80,7 @@ export class SceneManager {
     layout: WarehouseLayout,
     callbacks: SceneCallbacks,
   ): void {
+    this.layout = layout;
     // Renderer
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -263,9 +265,8 @@ export class SceneManager {
     x: number,
     y: number,
     zHeight: number,
-    layout: WarehouseLayout,
   ): Promise<void> {
-    await this.cellLayer.materialise(rackId, layout);
+    await this.cellLayer.materialise(rackId, this.layout);
     this.cellLayer.highlight(label);
     this.flyTo(x, y, zHeight);
   }

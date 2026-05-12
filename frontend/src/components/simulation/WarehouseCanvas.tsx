@@ -36,12 +36,39 @@ export function WarehouseCanvas({
       onAccessPointClick,
     })
     sceneManagerRef.current = manager
+
+    const resizeToContainer = (): void => {
+      const el = containerRef.current
+      if (!el) return
+      manager.resize(el.clientWidth, el.clientHeight)
+    }
+
+    const raf = window.requestAnimationFrame(resizeToContainer)
+    const resizeId = window.setTimeout(resizeToContainer, 260)
+
     return () => {
+      window.cancelAnimationFrame(raf)
+      window.clearTimeout(resizeId)
       manager.destroy()
       sceneManagerRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layout])   // rebuild only when layout changes
+
+  useEffect(() => {
+    function resize(): void {
+      const el = containerRef.current
+      if (!el) return
+      sceneManagerRef.current?.resize(el.clientWidth, el.clientHeight)
+    }
+
+    window.addEventListener('resize', resize)
+    const raf = window.requestAnimationFrame(resize)
+    return () => {
+      window.removeEventListener('resize', resize)
+      window.cancelAnimationFrame(raf)
+    }
+  }, [sceneManagerRef])
 
   // Layer visibility
   useEffect(() => {
@@ -61,7 +88,7 @@ export function WarehouseCanvas({
   return (
     <div
       ref={containerRef}
-      className="absolute inset-0 rounded-xl overflow-hidden"
+      className="absolute inset-0 overflow-hidden"
       style={{ background: '#fafafa', cursor: 'grab' }}
     />
   )
