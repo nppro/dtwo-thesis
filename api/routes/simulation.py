@@ -507,7 +507,6 @@ async def get_run_metrics_by_uuid(
             {"uuid": run_uuid},
         )
         if run_check.scalar_one_or_none() is None:
-            from fastapi import HTTPException
             raise HTTPException(status_code=404, detail=f"run_uuid '{run_uuid}' not found")
 
     metric_map: dict[str, float] = {str(r[0]): float(r[1]) for r in rows}

@@ -170,10 +170,25 @@ async def get_warehouse_heatmap(
 # Derived from the 90 cm repeating unit: waypoint at y=n+61 accesses
 # rack row at y=n+32 (below) and y=n+90 (above), corrected for the warehouse
 # coordinate system where y increases northward.
-_WAYPOINT_ACCESS_OFFSETS = (
-    -29.0,   # rack row at y_waypoint − 29 (below, i.e. y_front of south pair)
-    +29.0,   # rack row at y_waypoint + 29 (above, i.e. y_back of north pair)
-)
+_STORAGE_BAY_WIDTH_CM = 32.0
+_LOWER_SLOT_WIDTH_CM = 16.0
+
+
+def _slot_width_for_level(z_level: int) -> float:
+    """Return the rendered width for one storage cell, not the whole rack row."""
+    return _STORAGE_BAY_WIDTH_CM if z_level >= 3 else _LOWER_SLOT_WIDTH_CM
+
+
+def _adjacent_rack_faces(y_cm: float, rack_face_ys: list[float]) -> tuple[float, float]:
+    """Return nearest rack-face rows below and above a corridor waypoint."""
+    if not rack_face_ys:
+        return y_cm, y_cm
+
+    below = [y for y in rack_face_ys if y <= y_cm]
+    above = [y for y in rack_face_ys if y >= y_cm]
+    below_y = max(below) if below else rack_face_ys[0]
+    above_y = min(above) if above else rack_face_ys[-1]
+    return below_y, above_y
 
 
 @router.get("/layout", response_model=WarehouseLayoutResponse)
@@ -190,22 +205,6 @@ async def get_warehouse_layout(db: AsyncDB) -> WarehouseLayoutResponse:
         CorridorDescriptor(label="CC", x_cm=403.0, y_start_cm=-29.0, y_end_cm=1471.0, width_cm=20.0),
         CorridorDescriptor(label="RC", x_cm=686.0, y_start_cm=631.0, y_end_cm=1471.0, width_cm=20.0),
     ]
-
-    # ── Waypoints from nav_waypoints table ────────────────────────────────────
-    wp_rows = await db.execute(
-        text("SELECT label, x_cm, y_cm, corridor FROM nav_waypoints ORDER BY label")
-    )
-    waypoints = []
-    for row in wp_rows.fetchall():
-        label, x_cm, y_cm, corridor = row
-        waypoints.append(WaypointDescriptor(
-            label=str(label),
-            x_cm=float(x_cm),
-            y_cm=float(y_cm),
-            corridor=str(corridor),
-            rack_rows_below_y=float(y_cm) + _WAYPOINT_ACCESS_OFFSETS[0],
-            rack_rows_above_y=float(y_cm) + _WAYPOINT_ACCESS_OFFSETS[1],
-        ))
 
     # ── Zones from warehouse_zones table ─────────────────────────────────────
     zone_rows = await db.execute(
@@ -257,6 +256,29 @@ async def get_warehouse_layout(db: AsyncDB) -> WarehouseLayoutResponse:
         )
         for r in rack_rows.fetchall()
     ]
+
+    rack_face_ys = sorted({
+        y
+        for rack in racks
+        for y in (rack.y_front_cm, rack.y_back_cm)
+    })
+
+    # ── Waypoints from nav_waypoints table ────────────────────────────────────
+    wp_rows = await db.execute(
+        text("SELECT label, x_cm, y_cm, corridor FROM nav_waypoints ORDER BY label")
+    )
+    waypoints = []
+    for row in wp_rows.fetchall():
+        label, x_cm, y_cm, corridor = row
+        below_y, above_y = _adjacent_rack_faces(float(y_cm), rack_face_ys)
+        waypoints.append(WaypointDescriptor(
+            label=str(label),
+            x_cm=float(x_cm),
+            y_cm=float(y_cm),
+            corridor=str(corridor),
+            rack_rows_below_y=below_y,
+            rack_rows_above_y=above_y,
+        ))
 
     # ── Counts ────────────────────────────────────────────────────────────────
     aisle_count_row = await db.execute(text("SELECT COUNT(*) FROM aisle_segments"))
@@ -468,7 +490,7 @@ async def get_picker_route(
 # C7 — GET /warehouse/storage_locations?search={query}&rack_id={rack_id}
 # Supports the frontend item-search box and LOD cell materialisation.
 # At least one of search or rack_id must be provided.
-# slot_width_cm = x_span_cm / 3 for z=1,2; = x_span_cm for z=3,4.
+# slot_width_cm is a physical cell width, not the full rack-row span.
 # ══════════════════════════════════════════════════════════════════════════════
 
 @router.get("/storage_locations", response_model=StorageLocationSearchResponse)
@@ -482,7 +504,7 @@ async def get_storage_locations(
 
     At least one parameter must be supplied.
     Returns up to 10 results for search queries.
-    slot_width_cm = x_span_cm / 3 for levels 1–2; = x_span_cm for levels 3–4.
+    slot_width_cm is 16 cm for lower divided slots and 32 cm for upper bays.
     """
     if not search and not rack_id:
         raise HTTPException(
@@ -513,18 +535,10 @@ async def get_storage_locations(
             ),
             {"rack_id": rack_id},
         )
-        # Also fetch rack x_span for slot_width calculation
-        span_result = await db.execute(
-            text("SELECT x_span_cm FROM rack_geometry WHERE rack_id = :rid"),
-            {"rid": rack_id},
-        )
-        x_span_row = span_result.fetchone()
-        x_span_cm = float(x_span_row[0]) if x_span_row else None
-
         for r in rack_result.fetchall():
             label = str(r[0])
             z_level = int(float(r[3]))
-            slot_w = (x_span_cm / 3.0) if (x_span_cm and z_level <= 2) else x_span_cm
+            slot_w = _slot_width_for_level(z_level)
             # Parse zone/aisle from label e.g. "A-14-11" → zone="A", aisle="14"
             parts = label.split("-")
             zone_str  = parts[0] if len(parts) >= 1 else None
@@ -537,8 +551,8 @@ async def get_storage_locations(
                 zone=zone_str,
                 aisle=aisle_str,
                 rack_id=rack_id,
-                x_span_cm=x_span_cm,
-                slot_width_cm=round(slot_w, 2) if slot_w else None,
+                x_span_cm=_STORAGE_BAY_WIDTH_CM,
+                slot_width_cm=round(slot_w, 2),
             ))
 
     else:
@@ -548,7 +562,7 @@ async def get_storage_locations(
             text(
                 """
                 SELECT sl.original_location, sl.x_cm, sl.y_cm, sl.z_cm,
-                       rg.rack_id, rg.x_span_cm
+                       rg.rack_id
                 FROM storage_locations sl
                 LEFT JOIN rack_geometry rg ON (
                     sl.x_cm BETWEEN rg.x_center_cm - rg.x_span_cm / 2.0 - 2
@@ -566,8 +580,7 @@ async def get_storage_locations(
         for r in search_result.fetchall():
             label = str(r[0])
             z_level = int(float(r[3]))
-            x_span_cm = float(r[5]) if r[5] is not None else None
-            slot_w = (x_span_cm / 3.0) if (x_span_cm and z_level <= 2) else x_span_cm
+            slot_w = _slot_width_for_level(z_level)
             parts = label.split("-")
             zone_str  = parts[0] if len(parts) >= 1 else None
             aisle_str = parts[1] if len(parts) >= 2 else None
@@ -579,8 +592,8 @@ async def get_storage_locations(
                 zone=zone_str,
                 aisle=aisle_str,
                 rack_id=str(r[4]) if r[4] else None,
-                x_span_cm=x_span_cm,
-                slot_width_cm=round(slot_w, 2) if slot_w else None,
+                x_span_cm=_STORAGE_BAY_WIDTH_CM,
+                slot_width_cm=round(slot_w, 2),
             ))
 
     return StorageLocationSearchResponse(results=results)

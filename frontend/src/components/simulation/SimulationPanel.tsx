@@ -1,91 +1,183 @@
-import type { ReactElement } from 'react'
-import { Box, Route, ShieldAlert, Thermometer, Warehouse } from 'lucide-react'
-import { CongestionLegend } from './CongestionLegend'
-
-const layerToggles = [
-  { label: 'Heatmap', icon: Thermometer, active: true },
-  { label: 'Picker routes', icon: Route, active: true },
-  { label: 'Blocked zones', icon: ShieldAlert, active: false },
-  { label: 'SKU density', icon: Box, active: true },
-] as const
+import { useState, useRef, type ReactElement } from 'react'
+import { Box, Route, ShieldAlert, Thermometer } from 'lucide-react'
+import { CongestionLegend }   from './CongestionLegend'
+import { WarehouseCanvas }    from './WarehouseCanvas'
+import { SimRunSelector }     from './ui/SimRunSelector'
+import { LiveMetricsStrip }   from './ui/LiveMetricsStrip'
+import { BottleneckPanel }    from './ui/BottleneckPanel'
+import { ItemSearchBox }      from './ui/ItemSearchBox'
+import { SelectedItemPanel }  from './ui/SelectedItemPanel'
+import { AlertToasts }        from './ui/AlertToasts'
+import { useSimulationWebSocket } from '../../hooks/useSimulationWebSocket'
+import { useCongestion }      from '../../hooks/useCongestion'
+import { SceneManager }       from './scene/SceneManager'
+import type { LayerVisibility, StorageLocationResult, AisleSegmentCongestion } from '../../types/warehouse'
 
 interface SimulationPanelProps {
-  title?: string
+  title?:  string
+  /** Legacy prop kept for backward compat with ComparisonDashboard — currently unused */
   accent?: 'blue' | 'green' | 'red'
 }
 
 export function SimulationPanel({
-  title = '3D Warehouse Simulation',
-  accent = 'blue',
+  title = 'Live Warehouse Digital Twin',
+  accent: _accent,   // accepted but not used in the 3D panel
 }: SimulationPanelProps): ReactElement {
-  const accentClass = {
-    blue: 'text-primary bg-primary-soft',
-    green: 'text-success bg-success-soft',
-    red: 'text-danger bg-danger-soft',
-  }[accent]
+  const [runUuid,  setRunUuid]  = useState<string | null>(null)
+  const [layout,   setLayout]   = useState('Z1.0')
+  const [layers,   setLayers]   = useState<LayerVisibility>({
+    heatmap:      true,
+    pickerRoutes: true,
+    blockedZones: false,
+    skuDensity:   true,
+    navLayer:     false,
+    accessPoints: true,
+  })
+  const [selected, setSelected] = useState<StorageLocationResult | null>(null)
+
+  const sceneManagerRef = useRef<SceneManager | null>(null)
+
+  const { wsState, alerts, isConnected } = useSimulationWebSocket(runUuid)
+
+  // Fallback poll when WebSocket is not connected
+  const { data: polledCongestion } = useCongestion(runUuid, !isConnected)
+
+  // Prefer live WS data; fall back to polled snapshot; default to null
+  const congestionData: readonly AisleSegmentCongestion[] | null =
+    (wsState?.pickers_in_aisles as unknown as readonly AisleSegmentCongestion[]) ??
+    polledCongestion?.segments ??
+    null
+
+  function toggleLayer(key: keyof LayerVisibility): void {
+    setLayers(prev => ({ ...prev, [key]: !prev[key] }))
+  }
+
+  const layerConfig: Array<{
+    key: keyof LayerVisibility
+    label: string
+    icon: React.ElementType
+  }> = [
+    { key: 'heatmap',      label: 'Heatmap',       icon: Thermometer },
+    { key: 'pickerRoutes', label: 'Picker routes',  icon: Route       },
+    { key: 'blockedZones', label: 'Blocked zones',  icon: ShieldAlert },
+    { key: 'skuDensity',   label: 'SKU density',    icon: Box         },
+  ]
+
+  function handleCellSelect(label: string, rackId: string): void {
+    console.log('cell selected', label, rackId)
+    // SelectedItemPanel populated once a search selects a full StorageLocationResult
+  }
+
+  function handlePickerSelect(seg: string, occ: number, prob: number): void {
+    console.log('picker selected', seg, occ, prob)
+  }
+
+  function handleAccessPointClick(label: string, belowY: number, aboveY: number): void {
+    console.log('access point clicked', label, belowY, aboveY)
+  }
 
   return (
     <section className="dtwo-card overflow-hidden">
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-card-border px-5 py-4">
         <div>
           <h2 className="text-base font-semibold text-foreground">{title}</h2>
-          <p className="text-sm text-muted">Canvas-ready viewport with live optimization overlays</p>
-        </div>
-        <CongestionLegend />
-      </div>
-
-      <div className="grid gap-4 p-5 lg:grid-cols-[1fr_220px]">
-        <div className="relative min-h-[320px] overflow-hidden rounded-xl border border-card-border bg-slate-100 md:min-h-[460px]">
-          <div className="absolute inset-5 grid grid-cols-8 grid-rows-5 gap-2">
-            {Array.from({ length: 40 }).map((_, index) => {
-              const level =
-                index % 13 === 0
-                  ? 'heatmap-very-high'
-                  : index % 7 === 0
-                    ? 'heatmap-high'
-                    : index % 5 === 0
-                      ? 'heatmap-medium'
-                      : index % 3 === 0
-                        ? 'heatmap-low'
-                        : 'heatmap-neutral'
-
-              return (
-                <div
-                  key={index}
-                  className={`rounded-lg border border-white/80 ${level} opacity-75`}
-                />
-              )
-            })}
-          </div>
-          <div className="absolute left-6 top-6 rounded-xl bg-card/90 p-3 shadow-card">
-            <Warehouse className={accentClass} size={28} />
-          </div>
-          <div className="absolute bottom-6 left-6 right-6 rounded-xl border border-card-border bg-card/95 p-4">
-            <p className="text-sm font-semibold text-foreground">React Three Fiber mount point</p>
-            <p className="mt-1 text-xs text-muted">
-              Replace this preview with the existing Canvas scene when the 3D module is added.
-            </p>
-          </div>
-        </div>
-
-        <div className="space-y-3">
-          <p className="text-xs font-semibold uppercase tracking-wide text-muted">
-            Layers
+          <p className="text-sm text-muted">
+            {isConnected
+              ? '🟢 Live stream active'
+              : runUuid
+                ? '🟡 Polling fallback'
+                : 'Select a run to begin'}
           </p>
-          {layerToggles.map(({ label, icon: Icon, active }) => (
-            <label
-              key={label}
-              className="flex items-center justify-between rounded-xl border border-card-border bg-card px-3 py-3 text-sm font-medium text-slate-700"
-            >
-              <span className="flex items-center gap-2">
-                <Icon size={16} className={active ? 'text-primary' : 'text-muted'} />
-                {label}
-              </span>
-              <input type="checkbox" defaultChecked={active} className="h-4 w-4 accent-primary" />
-            </label>
-          ))}
+        </div>
+        <div className="flex items-center gap-3">
+          <SimRunSelector selected={runUuid} onSelect={setRunUuid} />
+          <CongestionLegend />
         </div>
       </div>
+
+      {/* Layout version selector */}
+      <div className="flex gap-2 border-b border-card-border px-5 py-2">
+        {['Z1.0', 'Z2.0', 'Z3.0', 'Z4.0'].map(v => (
+          <button
+            key={v}
+            onClick={() => setLayout(v)}
+            className={`rounded px-3 py-1 text-xs font-semibold transition ${
+              layout === v
+                ? 'bg-primary text-white'
+                : 'text-muted hover:bg-slate-100'
+            }`}
+          >
+            {v}
+          </button>
+        ))}
+      </div>
+
+      {/* Toolbar: layer toggles + metrics strip (compact bar above canvas) */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-card-border bg-white px-5 py-2">
+        <span className="text-xs font-semibold uppercase tracking-wide text-muted">Layers</span>
+        {layerConfig.map(({ key, label, icon: Icon }) => (
+          <label
+            key={key}
+            className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+              layers[key]
+                ? 'border-primary/40 bg-primary/5 text-primary'
+                : 'border-card-border text-muted hover:bg-slate-50'
+            }`}
+          >
+            <Icon size={13} />
+            {label}
+            <input
+              type="checkbox"
+              checked={layers[key]}
+              onChange={() => toggleLayer(key)}
+              className="sr-only"
+            />
+          </label>
+        ))}
+        {runUuid && (
+          <div className="ml-auto">
+            <LiveMetricsStrip runUuid={runUuid} />
+          </div>
+        )}
+      </div>
+
+      {/* Three.js canvas — full width, tall */}
+      <div className="relative overflow-hidden bg-[#fafafa]" style={{ height: 'calc(100vh - 260px)', minHeight: '560px' }}>
+        <WarehouseCanvas
+          runUuid={runUuid}
+          layoutVersion={layout}
+          layerVisibility={layers}
+          congestionData={congestionData}
+          onCellSelect={handleCellSelect}
+          onPickerSelect={handlePickerSelect}
+          onAccessPointClick={handleAccessPointClick}
+          sceneManagerRef={sceneManagerRef}
+        />
+
+        {/* Search overlay (top-left inside canvas) */}
+        <div className="absolute left-3 top-3 z-10">
+          <ItemSearchBox sceneManagerRef={sceneManagerRef} />
+        </div>
+
+        {/* Camera controls hint — light style for white background */}
+        <div className="absolute bottom-3 right-3 z-10 rounded-lg bg-white/80 px-2 py-1 text-xs text-slate-400 shadow-sm ring-1 ring-slate-200">
+          Drag=orbit · Wheel=zoom · T/P/I=views · N=nav · R=rotate
+        </div>
+
+        {/* Bottleneck panel — bottom-left overlay */}
+        {wsState && (
+          <div className="absolute bottom-3 left-3 z-10">
+            <BottleneckPanel segments={[...wsState.pickers_in_aisles]} />
+          </div>
+        )}
+
+        {/* Alert toasts */}
+        <AlertToasts alerts={alerts} />
+      </div>
+
+      {/* Slide-in detail panel */}
+      <SelectedItemPanel selection={selected} onClose={() => setSelected(null)} />
     </section>
   )
 }
