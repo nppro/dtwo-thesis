@@ -26,9 +26,8 @@ const CELL_DEPTH = 28;
 const CELL_HEIGHT = 60;
 
 // CHIỀU NGANG THẬT: 882cm (8.82m)
-const RACK_WIDTH_X = 56; // Độ dày kệ (cm) -> Giúp mở rộng lối đi
+const RACK_WIDTH_X = 60; // Độ dày kệ (cm) -> Giúp mở rộng lối đi
 const RACK_HEIGHT_Y = 260; // Chiều cao (cm)
-const RACK_LENGTH_Z = 880; // Chiều dài dãy kệ (cm)
 
 const AISLE_WIDTH = 200;
 
@@ -49,11 +48,7 @@ export class RackLayer {
   private meshes: Map<string, THREE.InstancedMesh> = new Map();
   private hitboxes: THREE.Mesh[] = [];
   private dynamicCellGroup: THREE.Group = new THREE.Group();
-  private defaultCellLeftX = 0;
-  private defaultCellRightX = 0;
-  private defaultCellStartY = 0;
   private hoverZoneKey: string | null = null;
-
   private layout: WarehouseLayout;
 
   /**
@@ -64,6 +59,8 @@ export class RackLayer {
     string,
     { zoneKey: string; index: number; rack: RackDescriptor }
   > = new Map();
+
+  public rackGroup: Map<string, THREE.Group> = new Map();
 
   constructor(scene: THREE.Object3D, layout: WarehouseLayout) {
     this.layout = layout;
@@ -111,6 +108,7 @@ export class RackLayer {
 
         // Lưu vào Map để có thể truy xuất/highlight sau này
         this.rackIndexMap.set(rack.rack_id, { zoneKey: zk, index: i, rack });
+        this.rackGroup.set(rack.rack_id, rackModel);
       });
 
       scene.add(zoneGroup);

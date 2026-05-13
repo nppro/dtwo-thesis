@@ -123,9 +123,6 @@ export class SceneManager {
     const axesHelper = new THREE.AxesHelper(5); // Tham số là độ dài của các trục (5 mét)
     this.scene.add(axesHelper);
 
-    // const gridHelper = new THREE.GridHelper(30, 30); // Lưới 30mx30m, chia mỗi ô 1m
-    // this.scene.add(gridHelper);
-
     // Build layers
     this.warehouseShellLayer = new WarehouseShellLayer(this.sceneRoot);
     this.corridorLayer = new CorridorLayer(this.sceneRoot, layout);
@@ -140,6 +137,7 @@ export class SceneManager {
     this.heatmapLayer = new HeatmapLayer(this.sceneRoot, layout);
     this.navLayer = new NavLayer(this.sceneRoot, layout);
     this.cellLayer = new CellLayer(this.sceneRoot, callbacks.onCellSelect);
+    this.cellLayer.fillMockInventory(this.rackLayer.rackGroup);
 
     // Suppress unused variable warning — corridorLayer / zoneLayer build the scene in their constructors
     void this.warehouseShellLayer;

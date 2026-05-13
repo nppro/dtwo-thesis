@@ -10,6 +10,7 @@ export const DRAWING_RACK_LARGE_WIDTH_UNITS = 144.5;
 export const DRAWING_AISLE_GAP_UNITS = 154;
 export const FLOOR_GRID_INTERVAL_UNITS = 100;
 export const DRAWING_RACK_FULL_WIDTH = 880;
+export const RACK_WIDTH_X = 60;
 export const DRAWING_VERTICAL_OFFSETS = {
   fullDepth: 1888,
   upperGap: 116,
