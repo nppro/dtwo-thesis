@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, type ReactElement } from 'react'
+import { useEffect, useMemo, useState, useRef, type ReactElement } from 'react'
 import { Activity, Box, ChevronDown, ChevronUp, Layers, Route, ShieldAlert, Thermometer } from 'lucide-react'
 import { CongestionLegend }   from './CongestionLegend'
 import { WarehouseCanvas }    from './WarehouseCanvas'
@@ -11,7 +11,23 @@ import { AlertToasts }        from './ui/AlertToasts'
 import { useSimulationWebSocket } from '../../hooks/useSimulationWebSocket'
 import { useCongestion }      from '../../hooks/useCongestion'
 import { SceneManager }       from './scene/SceneManager'
-import type { LayerVisibility, StorageLocationResult, AisleSegmentCongestion } from '../../types/warehouse'
+import { warehouseApi }       from '../../services/modules/WarehouseApiService'
+import type { LayerVisibility, StorageLocationResult, AisleSegmentCongestion, RouteWaypoint } from '../../types/warehouse'
+
+const MAX_OPERATOR_ID = 22
+
+interface SegmentCoords {
+  x_start_cm: number
+  y_start_cm: number
+  x_end_cm:   number
+  y_end_cm:   number
+}
+
+interface SelectedPickerInfo {
+  segLabel:     string
+  occupancy:    number
+  blockingProb: number
+}
 
 interface SimulationPanelProps {
   title?:  string
@@ -36,6 +52,8 @@ export function SimulationPanel({
     accessPoints: true,
   })
   const [selected, setSelected] = useState<StorageLocationResult | null>(null)
+  const [selectedPicker, setSelectedPicker] = useState<SelectedPickerInfo | null>(null)
+  const [pickerRoutes, setPickerRoutes] = useState<RouteWaypoint[][]>([])
   const [controlsOpen, setControlsOpen] = useState(true)
   const [metricsOpen, setMetricsOpen] = useState(false)
   const [bottlenecksOpen, setBottlenecksOpen] = useState(false)
@@ -55,11 +73,67 @@ export function SimulationPanel({
   // Fallback poll when WebSocket is not connected
   const { data: polledCongestion } = useCongestion(runUuid, !isConnected)
 
-  // Prefer live WS data; fall back to polled snapshot; default to null
-  const congestionData: readonly AisleSegmentCongestion[] | null =
-    (wsState?.pickers_in_aisles as unknown as readonly AisleSegmentCongestion[]) ??
-    polledCongestion?.segments ??
-    null
+  // Segment coordinate cache — WS state_update messages omit x/y coordinates,
+  // so we remember them from the first successful poll response. Stored in a
+  // ref so the cache survives re-renders without triggering them.
+  const segmentCoordCacheRef = useRef<Map<string, SegmentCoords>>(new Map())
+
+  useEffect(() => {
+    if (!polledCongestion?.segments) return
+    const cache = segmentCoordCacheRef.current
+    for (const seg of polledCongestion.segments) {
+      cache.set(seg.segment_label, {
+        x_start_cm: seg.x_start_cm,
+        y_start_cm: seg.y_start_cm,
+        x_end_cm:   seg.x_end_cm,
+        y_end_cm:   seg.y_end_cm,
+      })
+    }
+  }, [polledCongestion])
+
+  // Prefer live WS data (enriched with cached coordinates); fall back to
+  // polled snapshot; default to null (pre-wave → pickers idle in staging)
+  const congestionData: readonly AisleSegmentCongestion[] | null = useMemo(() => {
+    if (wsState?.pickers_in_aisles) {
+      const cache = segmentCoordCacheRef.current
+      return wsState.pickers_in_aisles.map((ws): AisleSegmentCongestion => {
+        const coords = cache.get(ws.segment_label)
+        return {
+          ...ws,
+          x_start_cm: coords?.x_start_cm ?? 0,
+          y_start_cm: coords?.y_start_cm ?? 0,
+          x_end_cm:   coords?.x_end_cm   ?? 0,
+          y_end_cm:   coords?.y_end_cm   ?? 0,
+          was_blocked: ws.blocking_probability > 0.7,
+          heat_level: ws.blocking_probability < 0.3 ? 'low'
+                    : ws.blocking_probability < 0.7 ? 'medium' : 'high',
+        }
+      })
+    }
+    return polledCongestion?.segments ?? null
+  }, [wsState, polledCongestion])
+
+  // Fetch picker routes for operators 1–22 when a run is selected.
+  // Promise.allSettled — not every operator participates in every run.
+  useEffect(() => {
+    setPickerRoutes([])
+    setSelectedPicker(null)
+    if (!runUuid) return
+    let cancelled = false
+
+    const operatorIds = Array.from({ length: MAX_OPERATOR_ID }, (_, i) => i + 1)
+    Promise.allSettled(operatorIds.map(id => warehouseApi.getPickerRoute(runUuid, id)))
+      .then(results => {
+        if (cancelled) return
+        const routes = results
+          .filter((r): r is PromiseFulfilledResult<RouteWaypoint[]> => r.status === 'fulfilled')
+          .map(r => r.value)
+          .filter(waypoints => waypoints.length > 0)
+        setPickerRoutes(routes)
+      })
+
+    return () => { cancelled = true }
+  }, [runUuid])
 
   function toggleLayer(key: keyof LayerVisibility): void {
     setLayers(prev => ({ ...prev, [key]: !prev[key] }))
@@ -82,7 +156,7 @@ export function SimulationPanel({
   }
 
   function handlePickerSelect(seg: string, occ: number, prob: number): void {
-    console.log('picker selected', seg, occ, prob)
+    setSelectedPicker({ segLabel: seg, occupancy: occ, blockingProb: prob })
   }
 
   function handleAccessPointClick(label: string, belowY: number, aboveY: number): void {
@@ -152,6 +226,7 @@ export function SimulationPanel({
           layoutVersion={layout}
           layerVisibility={layers}
           congestionData={congestionData}
+          pickerRoutes={pickerRoutes}
           onCellSelect={handleCellSelect}
           onPickerSelect={handlePickerSelect}
           onAccessPointClick={handleAccessPointClick}
@@ -222,6 +297,39 @@ export function SimulationPanel({
                 <LiveMetricsStrip runUuid={runUuid} />
               </div>
             )}
+          </div>
+        )}
+
+        {/* Selected picker info card — bottom-right, above the camera hint */}
+        {selectedPicker && (
+          <div className="absolute bottom-12 right-3 z-20 rounded-xl border border-white/70 bg-white/80 p-3 text-xs shadow-md backdrop-blur-md">
+            <p className="font-semibold text-foreground">{selectedPicker.segLabel}</p>
+            <p className="text-slate-600">Occupancy: {selectedPicker.occupancy}</p>
+            <p className="text-slate-600">
+              Blocking prob: {(selectedPicker.blockingProb * 100).toFixed(1)}%
+            </p>
+            <span
+              className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                selectedPicker.blockingProb >= 0.7
+                  ? 'bg-red-100 text-red-700'
+                  : selectedPicker.blockingProb >= 0.3
+                    ? 'bg-amber-100 text-amber-700'
+                    : 'bg-emerald-100 text-emerald-700'
+              }`}
+            >
+              {selectedPicker.blockingProb >= 0.7
+                ? 'high'
+                : selectedPicker.blockingProb >= 0.3
+                  ? 'medium'
+                  : 'low'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedPicker(null)}
+              className="mt-1 block text-muted hover:text-slate-700"
+            >
+              ✕ close
+            </button>
           </div>
         )}
 

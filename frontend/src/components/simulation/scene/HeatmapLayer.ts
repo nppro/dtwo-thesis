@@ -7,8 +7,10 @@ import {
   convertApiToWorld,
   getWarehouseBounds,
   SCALE_FACTOR,
+  DRAWING_RACK_FULL_WIDTH,
   WarehouseBounds,
 } from "./SceneCoordinates";
+import { stagingScatter } from "./PickerRouteLayer";
 
 const HEAT_COLORS = {
   low: new THREE.Color(0x22d3a0),
@@ -30,6 +32,9 @@ export class HeatmapLayer {
   private planes: Map<string, THREE.Mesh> = new Map(); // segment_label → plane
   private dotPool: PickerDot[] = [];
   private bounds: WarehouseBounds;
+  // Staging rect in RENDERED drawing-space cm (matches RackLayer placement),
+  // not raw API cm — racks are repositioned by calculateRackPositionByZone().
+  private stagingRectCm = { xMin: 1361, xMax: 2241, yMin: 0, yMax: 540 };
 
   constructor(scene: THREE.Object3D, layout: WarehouseLayout) {
     this.group = new THREE.Group();
@@ -87,10 +92,73 @@ export class HeatmapLayer {
       this.group.add(m);
     }
 
+    // Mirror of RackLayer.calculateRackPositionByZone("right_lower"):
+    // rendered x centre = x_min + x_max/2 + DRAWING_RACK_FULL_WIDTH + 154.
+    // Upper y band comes from the staging zone → visually the right-upper
+    // open floor, beside the left_upper rack block.
+    const rightLower = layout.zones.find((z) => z.zone_key === "right_lower");
+    const staging = layout.zones.find((z) => z.zone_key === "staging");
+    if (rightLower) {
+      const xCentre =
+        rightLower.x_min_cm +
+        rightLower.x_max_cm / 2 +
+        DRAWING_RACK_FULL_WIDTH +
+        154;
+      this.stagingRectCm = {
+        xMin: xCentre - DRAWING_RACK_FULL_WIDTH / 2,
+        xMax: xCentre + DRAWING_RACK_FULL_WIDTH / 2,
+        yMin: staging?.y_min_cm ?? 0,
+        yMax: staging?.y_max_cm ?? 540,
+      };
+    }
+
     scene.add(this.group);
+
+    // Pickers rest in the staging area until the first congestion update
+    this.showStagingIdle();
+  }
+
+  /**
+   * Pre-wave idle state: all pickers wait in the staging area before the
+   * wave releases. Scatters `count` dots deterministically inside the
+   * RENDERED staging rect (right-upper open floor, computed in the
+   * constructor to match RackLayer's drawing-space rack placement) so dots
+   * are visible — not at origin, not hidden — when no congestion data exists.
+   */
+  showStagingIdle(count = 22): void {
+    this.planes.forEach((p) => {
+      p.visible = false;
+    });
+    const { xMin, xMax, yMin, yMax } = this.stagingRectCm;
+    const margin = 20; // cm — keep dots off the zone edges
+    this.dotPool.forEach((d, i) => {
+      if (i >= count) {
+        d.mesh.visible = false;
+        return;
+      }
+      const rawX =
+        xMin + margin + stagingScatter(i + 1) * (xMax - xMin - 2 * margin);
+      const rawY =
+        yMin + margin + stagingScatter(i + 101) * (yMax - yMin - 2 * margin);
+      const pos = convertApiToWorld(rawX, rawY, this.bounds);
+      d.mesh.visible = true;
+      d.mesh.position.set(pos.x, 40 * SCALE_FACTOR, pos.z);
+      d.segmentLabel = "STAGING";
+      d.occupancy = count;
+      d.blockingProb = 0;
+      const mat = d.mesh.material as THREE.MeshPhongMaterial;
+      mat.color.setHex(0x22d3a0);
+      mat.emissive.setHex(0x22d3a0);
+    });
   }
 
   update(segments: AisleSegmentCongestion[], _t: number): void {
+    // No data yet → all pickers are still waiting in staging
+    if (segments.length === 0) {
+      this.showStagingIdle();
+      return;
+    }
+
     // Reset dots
     this.dotPool.forEach((d) => {
       d.mesh.visible = false;

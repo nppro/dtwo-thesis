@@ -1,13 +1,14 @@
 import { useEffect, useRef, type ReactElement, type MutableRefObject } from 'react'
 import { SceneManager } from './scene/SceneManager'
 import { useWarehouseLayout } from '../../hooks/useWarehouseLayout'
-import type { AisleSegmentCongestion, LayerVisibility } from '../../types/warehouse'
+import type { AisleSegmentCongestion, LayerVisibility, RouteWaypoint } from '../../types/warehouse'
 
 interface WarehouseCanvasProps {
   runUuid:            string | null
   layoutVersion:      string
   layerVisibility:    LayerVisibility
   congestionData:     readonly AisleSegmentCongestion[] | null
+  pickerRoutes:       RouteWaypoint[][]
   onCellSelect:       (label: string, rackId: string) => void
   onPickerSelect:     (segLabel: string, occupancy: number, blockingProb: number) => void
   onAccessPointClick: (label: string, belowY: number, aboveY: number) => void
@@ -18,6 +19,7 @@ export function WarehouseCanvas({
   layoutVersion,
   layerVisibility,
   congestionData,
+  pickerRoutes,
   onCellSelect,
   onPickerSelect,
   onAccessPointClick,
@@ -75,15 +77,23 @@ export function WarehouseCanvas({
     sceneManagerRef.current?.setLayerVisibility(layerVisibility)
   }, [layerVisibility, sceneManagerRef])
 
-  // Congestion data push
+  // Congestion data push — null/empty means the wave has not started yet,
+  // so picker dots rest in the staging area instead of hiding
   useEffect(() => {
-    if (congestionData) {
+    if (congestionData && congestionData.length > 0) {
       sceneManagerRef.current?.updateCongestion(
         congestionData as AisleSegmentCongestion[],
         performance.now() * 0.001
       )
+    } else {
+      sceneManagerRef.current?.showStagingIdle()
     }
   }, [congestionData, sceneManagerRef])
+
+  // Picker route push — re-runs when routes are fetched or scene rebuilds
+  useEffect(() => {
+    sceneManagerRef.current?.loadPickerRoutes(pickerRoutes)
+  }, [pickerRoutes, layout, sceneManagerRef])
 
   return (
     <div

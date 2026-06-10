@@ -4,6 +4,7 @@ import type {
   WarehouseLayout,
   LayerVisibility,
   AisleSegmentCongestion,
+  RouteWaypoint,
 } from "../../../types/warehouse";
 import { RackLayer } from "./RackLayer";
 import type { WarehouseCellApiData } from "./RackLayer";
@@ -11,6 +12,7 @@ import { CorridorLayer } from "./CorridorLayer";
 import { ZoneLayer } from "./ZoneLayer";
 import { AccessPointLayer } from "./AccessPointLayer";
 import { HeatmapLayer } from "./HeatmapLayer";
+import { PickerRouteLayer } from "./PickerRouteLayer";
 import { NavLayer } from "./NavLayer";
 import { CellLayer } from "./CellLayer";
 import { WarehouseShellLayer } from "./WarehouseShellLayer";
@@ -55,11 +57,12 @@ export class SceneManager {
 
   // Layers
   private corridorLayer!: CorridorLayer;
-  private zoneLayer!: ZoneLayer;
+  // private zoneLayer!: ZoneLayer;
   private rackLayer!: RackLayer;
   private warehouseShellLayer!: WarehouseShellLayer;
   private accessPointLayer!: AccessPointLayer;
   private heatmapLayer!: HeatmapLayer;
+  private pickerRouteLayer!: PickerRouteLayer;
   private navLayer!: NavLayer;
   private cellLayer!: CellLayer;
 
@@ -133,7 +136,7 @@ export class SceneManager {
     // Build layers
     this.warehouseShellLayer = new WarehouseShellLayer(this.sceneRoot);
     this.corridorLayer = new CorridorLayer(this.sceneRoot, layout);
-    this.zoneLayer = new ZoneLayer(this.sceneRoot, layout);
+    // this.zoneLayer = new ZoneLayer(this.sceneRoot, layout);
     this.rackLayer = new RackLayer(this.sceneRoot, layout);
 
     this.accessPointLayer = new AccessPointLayer(
@@ -142,6 +145,7 @@ export class SceneManager {
       callbacks.onAccessPointClick,
     );
     this.heatmapLayer = new HeatmapLayer(this.sceneRoot, layout);
+    this.pickerRouteLayer = new PickerRouteLayer(this.sceneRoot);
     this.navLayer = new NavLayer(this.sceneRoot, layout);
     this.cellLayer = new CellLayer(this.sceneRoot, callbacks.onCellSelect);
     this.reloadInventory();
@@ -149,7 +153,7 @@ export class SceneManager {
     // Suppress unused variable warning — corridorLayer / zoneLayer build the scene in their constructors
     void this.warehouseShellLayer;
     void this.corridorLayer;
-    void this.zoneLayer;
+    // void this.zoneLayer;
 
     // Events
     this.bindEvents(
@@ -227,6 +231,7 @@ export class SceneManager {
   // Public: update layer visibility from checkbox toggles
   setLayerVisibility(layers: LayerVisibility): void {
     this.heatmapLayer.setVisible(layers.heatmap);
+    this.pickerRouteLayer.setVisible(layers.pickerRoutes);
     this.navLayer.setVisible(layers.navLayer);
     this.accessPointLayer.setVisible(layers.accessPoints);
     // blockedZones and skuDensity are future extensions — wire when implemented
@@ -262,6 +267,16 @@ export class SceneManager {
   // Public: push new congestion data
   updateCongestion(segments: AisleSegmentCongestion[], t: number): void {
     this.heatmapLayer.update(segments, t);
+  }
+
+  // Public: load per-operator route waypoints and render tube paths
+  loadPickerRoutes(routes: RouteWaypoint[][]): void {
+    this.pickerRouteLayer.loadRoutes(routes);
+  }
+
+  // Public: pre-wave idle — render picker dots in the staging area
+  showStagingIdle(): void {
+    this.heatmapLayer.showStagingIdle();
   }
 
   populateWarehouse(
@@ -349,6 +364,7 @@ export class SceneManager {
     this.controls?.dispose();
     this.cellLayer?.dispose();
     this.rackLayer?.dispose();
+    this.pickerRouteLayer?.dispose();
     this.disposeScene();
     this.renderer.dispose();
     this.renderer.domElement.remove();

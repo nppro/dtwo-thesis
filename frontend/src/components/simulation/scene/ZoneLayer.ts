@@ -8,6 +8,7 @@ import {
 
 export class ZoneLayer {
   constructor(scene: THREE.Object3D, layout: WarehouseLayout) {
+    console.log("Rendering zones", layout.zones);
     for (const zone of layout.zones) {
       const w = (zone.x_max_cm - zone.x_min_cm) * SCALE_FACTOR;
       const d = (zone.y_max_cm - zone.y_min_cm) * SCALE_FACTOR;
