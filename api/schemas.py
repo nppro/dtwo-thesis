@@ -380,6 +380,48 @@ class StorageLocationSearchResponse(BaseModel):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# 3c. Inventory Snapshot schemas (GET /warehouse/inventory)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class InventoryItemMetadata(BaseModel):
+    weight: str | None = None        # e.g. "1.5kg" — null until weight data available
+    batch_id: str | None = None      # e.g. "B-2026-05"
+    abc_class: str | None = None     # "A" / "B" / "C" — null for random storage
+    storage_type: str                # "class_based" | "random"
+
+
+class InventoryItem(BaseModel):
+    cell_id: str                     # e.g. "A-24-11"
+    rack_id: str | None              # e.g. "rack_A-24_B-23_y0_left"; null if unresolved
+    sku: str                         # raw reference code from CSV, e.g. "8551FLX"
+    is_front: bool                   # true = front face of rack pair
+    scenario_index: int              # 0-based (0–17)
+    z_level: int                     # shelf level 1–4
+    slot_index: int                  # 0-based column index within (rack_id, is_front),
+                                     # ordered left→right by x_cm. Used by Three.js
+                                     # InstancedMesh to position each box horizontally.
+    status: str                      # "stored" | "reserved" | "empty"
+    quantity: float
+    metadata: InventoryItemMetadata
+
+
+class RackSummary(BaseModel):
+    rack_id: str
+    item_count: int
+    fill_ratio: float                # 0.0–1.0, items / total capacity
+
+
+class InventorySnapshotResponse(BaseModel):
+    """GET /warehouse/inventory — per-cell SKU snapshot for 3D box rendering."""
+    storage_type: str | None         # which policy was queried; null = all
+    scenario_index: int | None       # which of the 18 scenarios; null = all
+    rack_filter: str | None          # rack_id if filtered, else null
+    total_items: int
+    racks: list[RackSummary]         # per-rack summary for LOD heatmap on FE
+    items: list[InventoryItem]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # 4. Health schemas
 # ══════════════════════════════════════════════════════════════════════════════
 

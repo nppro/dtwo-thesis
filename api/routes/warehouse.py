@@ -31,9 +31,13 @@ from api.schemas import (
     CongestionLiveResponse,
     CongestionSegment,
     CorridorDescriptor,
+    InventoryItem,
+    InventoryItemMetadata,
+    InventorySnapshotResponse,
     PickerRouteResponse,
     PickerWaypoint,
     RackDescriptor,
+    RackSummary,
     StorageLocationResult,
     StorageLocationSearchResponse,
     WarehouseDimensions,
@@ -597,3 +601,175 @@ async def get_storage_locations(
             ))
 
     return StorageLocationSearchResponse(results=results)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# C8 — GET /warehouse/inventory
+# Per-cell SKU snapshot for 3D box rendering (InstancedMesh).
+# Full load (~2,292 rows) on page load; per-rack refresh after pick events.
+#
+# Loading strategy:
+#   • No rack_id → full snapshot (~60–80 KB gzipped).  Call once at page load.
+#   • With rack_id → ~88–92 rows for that rack.  Call after simulation pick
+#     events to refresh only the affected rack's InstancedMesh instances.
+#
+# The `racks[]` summary provides per-rack fill_ratio for the LOD heatmap at
+# zoom-out; `items[]` provides individual cell data for zoom-in rendering.
+# Capacity per rack: 4 levels × ~23 locations = 92 slots.
+# ══════════════════════════════════════════════════════════════════════════════
+
+_RACK_CAPACITY = 92  # 4 shelf levels × ~23 column positions per rack group
+
+
+@router.get(
+    "/inventory",
+    response_model=InventorySnapshotResponse,
+    summary="Inventory Snapshot — stored boxes by storage policy and scenario",
+    tags=["warehouse"],
+)
+async def get_inventory_snapshot(
+    db: AsyncDB,
+    storage_type: str = Query(
+        ...,
+        description="Storage policy: 'class_based' or 'random'. Required.",
+    ),
+    scenario_index: int | None = Query(
+        default=None,
+        ge=0,
+        le=17,
+        description="Which of the 18 storage scenarios to load (0-based). Omit to return all.",
+    ),
+    rack_id: str | None = Query(
+        default=None,
+        description=(
+            "Optional. Filter by rack group ID "
+            "(e.g. 'rack_A-24_B-23_y0_left'). "
+            "Omit to return all ~2,292 locations. "
+            "Use for targeted refresh after a pick event during simulation."
+        ),
+    ),
+) -> InventorySnapshotResponse:
+    """
+    Returns InventoryCell rows for the given storage policy + scenario.
+
+    - No rack_id: returns full warehouse inventory (~2,292 rows). Call once on
+      page load.
+    - With rack_id: returns ~92 rows for that rack only. Call after pick events
+      to refresh only that rack's InstancedMesh instances.
+
+    Joins storage_locations to resolve cell_id.  Aggregates per-rack fill_ratio
+    for the frontend LOD heatmap.
+    """
+    if storage_type is not None and storage_type not in {"class_based", "random"}:
+        raise HTTPException(
+            status_code=422,
+            detail="storage_type must be 'class_based' or 'random'",
+        )
+
+    # ── Query inventory_cells JOIN storage_locations ───────────────────────────
+    sql = """
+        SELECT
+            ic.id,
+            ic.rack_id,
+            ic.sku,
+            ic.is_front,
+            ic.scenario_index,
+            ic.z_level,
+            ic.status,
+            ic.quantity,
+            ic.weight_kg,
+            ic.batch_id,
+            ic.abc_class,
+            ic.storage_type,
+            sl.original_location  AS cell_id,
+            (
+                DENSE_RANK() OVER (
+                    PARTITION BY ic.rack_id, ic.is_front
+                    ORDER BY sl.x_cm        -- index 0 = lowest x_cm (near LC corridor, e.g. A-24-13)
+                                            -- index 17 = highest x_cm (near CC corridor, e.g. A-14-11)
+                ) - 1
+            )::int                AS slot_index
+        FROM inventory_cells ic
+        JOIN storage_locations sl ON ic.location_id = sl.id
+        WHERE ic.status != 'empty'
+    """
+    params: dict = {}
+    if storage_type is not None:
+        sql += "  AND ic.storage_type = :storage_type\n"
+        params["storage_type"] = storage_type
+    if scenario_index is not None:
+        sql += "  AND ic.scenario_index = :scenario_index\n"
+        params["scenario_index"] = scenario_index
+    if rack_id:
+        sql += "  AND ic.rack_id = :rack_id\n"
+        params["rack_id"] = rack_id
+
+    sql += "ORDER BY ic.rack_id, ic.is_front, sl.x_cm, ic.z_level"
+
+    result = await db.execute(text(sql), params)
+    rows = result.fetchall()
+
+    # ── Build items list ───────────────────────────────────────────────────────
+    items: list[InventoryItem] = []
+    rack_counts: dict[str, int] = {}
+
+    for row in rows:
+        (
+            _id,
+            r_rack_id,
+            sku,
+            is_front,
+            sc_index,
+            z_level,
+            status,
+            quantity,
+            weight_kg,
+            batch_id,
+            abc_class,
+            st,
+            cell_id,
+            slot_index,
+        ) = row
+
+        items.append(
+            InventoryItem(
+                cell_id=str(cell_id),
+                rack_id=str(r_rack_id) if r_rack_id else None,
+                sku=str(sku),
+                is_front=bool(is_front),
+                scenario_index=int(sc_index),
+                z_level=int(z_level),
+                slot_index=int(slot_index),
+                status=str(status),
+                quantity=float(quantity),
+                metadata=InventoryItemMetadata(
+                    weight=f"{float(weight_kg):.2f}kg" if weight_kg is not None else None,
+                    batch_id=str(batch_id) if batch_id else None,
+                    abc_class=str(abc_class) if abc_class else None,
+                    storage_type=str(st),
+                ),
+            )
+        )
+
+        if r_rack_id:
+            rack_key = str(r_rack_id)
+            rack_counts[rack_key] = rack_counts.get(rack_key, 0) + 1
+
+    # ── Build per-rack summary for FE LOD heatmap ─────────────────────────────
+    rack_summaries: list[RackSummary] = [
+        RackSummary(
+            rack_id=rid,
+            item_count=count,
+            fill_ratio=round(count / _RACK_CAPACITY, 3),
+        )
+        for rid, count in sorted(rack_counts.items())
+    ]
+
+    return InventorySnapshotResponse(
+        storage_type=storage_type,
+        scenario_index=scenario_index,
+        rack_filter=rack_id,
+        total_items=len(items),
+        racks=rack_summaries,
+        items=items,
+    )

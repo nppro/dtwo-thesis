@@ -14,6 +14,7 @@ import { HeatmapLayer } from "./HeatmapLayer";
 import { NavLayer } from "./NavLayer";
 import { CellLayer } from "./CellLayer";
 import { WarehouseShellLayer } from "./WarehouseShellLayer";
+import { warehouseApi } from "../../../services/modules/WarehouseApiService";
 import {
   DRAWING_DEPTH_UNITS,
   DRAWING_WIDTH_UNITS,
@@ -75,11 +76,17 @@ export class SceneManager {
   private onClick: ((e: MouseEvent) => void) | null = null;
   private onKeyDown: ((e: KeyboardEvent) => void) | null = null;
 
+  // Active scenario index (0–17). Controls which of the 18 simulation scenarios
+  // is rendered in the 3D scene. Change via setScenarioIndex().
+  private scenarioIndex: number = 0;
+
   init(
     container: HTMLDivElement,
     layout: WarehouseLayout,
     callbacks: SceneCallbacks,
+    scenarioIndex: number = 0,
   ): void {
+    this.scenarioIndex = scenarioIndex;
     this.layout = layout;
     // Renderer
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
@@ -137,7 +144,7 @@ export class SceneManager {
     this.heatmapLayer = new HeatmapLayer(this.sceneRoot, layout);
     this.navLayer = new NavLayer(this.sceneRoot, layout);
     this.cellLayer = new CellLayer(this.sceneRoot, callbacks.onCellSelect);
-    this.cellLayer.fillMockInventory(this.rackLayer.rackGroup);
+    this.reloadInventory();
 
     // Suppress unused variable warning — corridorLayer / zoneLayer build the scene in their constructors
     void this.warehouseShellLayer;
@@ -223,6 +230,33 @@ export class SceneManager {
     this.navLayer.setVisible(layers.navLayer);
     this.accessPointLayer.setVisible(layers.accessPoints);
     // blockedZones and skuDensity are future extensions — wire when implemented
+  }
+
+  // ── Inventory / scenario helpers ────────────────────────────────────────────
+
+  /**
+   * Fetch exactly one scenario's worth of inventory (one SKU per physical cell)
+   * and hand it to CellLayer for rendering. Safe to call any time — clears and
+   * redraws the existing boxes on each call.
+   */
+  private reloadInventory(): void {
+    warehouseApi
+      .getInventorySnapshot("class_based", this.scenarioIndex)
+      .then((snapshot) => {
+        this.cellLayer.loadInventory(snapshot.items);
+        return this.cellLayer.fillInventory(this.rackLayer.rackGroup);
+      })
+      .catch((err) => console.warn("[CellLayer] inventory load failed", err));
+  }
+
+  /**
+   * Switch to a different simulation scenario (0–17) and re-render inventory.
+   * Each scenario represents a different stock-assignment plan from the CSV.
+   */
+  setScenarioIndex(index: number): void {
+    if (index < 0 || index > 17) return;
+    this.scenarioIndex = index;
+    this.reloadInventory();
   }
 
   // Public: push new congestion data

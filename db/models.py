@@ -91,6 +91,9 @@ class StorageLocation(Base):
     wave_assignments: Mapped[list[WaveAssignment]] = relationship(
         "WaveAssignment", back_populates="location"
     )
+    inventory_cells: Mapped[list["InventoryCell"]] = relationship(
+        "InventoryCell", back_populates="location"
+    )
 
     def __repr__(self) -> str:
         return (
@@ -554,6 +557,9 @@ class RackGeometry(Base):
     zone: Mapped["WarehouseZone | None"] = relationship(
         "WarehouseZone", back_populates="racks"
     )
+    inventory_cells: Mapped[list["InventoryCell"]] = relationship(
+        "InventoryCell", back_populates="rack"
+    )
 
     def __repr__(self) -> str:
         return f"<RackGeometry {self.rack_id} x={self.x_center_cm} y={self.y_front_cm}–{self.y_back_cm}>"
@@ -595,4 +601,87 @@ class PickerRoute(Base):
         return (
             f"<PickerRoute run={self.simulation_run_id} op={self.operator_id} "
             f"#{self.waypoint_order} {self.event_type} t={self.sim_time_s:.1f}s>"
+        )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# MODEL 17 — InventoryCell
+# One row = one SKU assigned to one storage location under one scenario.
+# Seeded at startup from Class_Based_Storage.csv (storage_type='class_based')
+# and Random_Storage.csv (storage_type='random').
+#
+# The 18 CSV columns are 18 different simulation scenarios (scenario_index 0–17),
+# NOT 18 physical bin slots. For 3D rendering, always query one scenario_index
+# at a time → working set is ~2,292 rows (one per storage location).
+#
+# Referenced by GET /warehouse/inventory for 3D box rendering.
+# Driver: psycopg 3.3.2 [binary] — never asyncpg.
+# ──────────────────────────────────────────────────────────────────────────────
+
+class InventoryCell(Base):
+    __tablename__ = "inventory_cells"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+
+    # Where
+    location_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("storage_locations.id"), nullable=False
+    )
+    rack_id: Mapped[str | None] = mapped_column(
+        String, ForeignKey("rack_geometry.rack_id"), nullable=True
+    )  # resolved at seed time by matching aisle prefix to RackGeometry.front_label / back_label
+
+    # What
+    sku: Mapped[str] = mapped_column(String, nullable=False)
+    quantity: Mapped[float] = mapped_column(Float, nullable=False)
+    z_level: Mapped[int] = mapped_column(Integer, nullable=False)    # 1–4, extracted from cell_id
+    is_front: Mapped[bool] = mapped_column(Boolean, nullable=False)  # true = front face of rack pair
+
+    # Scenario
+    scenario_index: Mapped[int] = mapped_column(
+        Integer, nullable=False
+    )  # 0-based index into the 18 CSV columns (0 = column "1" / "col_1")
+    storage_type: Mapped[str] = mapped_column(
+        String, nullable=False
+    )  # 'class_based' | 'random'
+    abc_class: Mapped[str | None] = mapped_column(
+        String, nullable=True
+    )  # A / B / C — populated from ABCCOD column in Class_Based_Storage; null for Random
+
+    # State (updated during simulation)
+    status: Mapped[str] = mapped_column(
+        String, default="stored", nullable=False
+    )  # 'stored' | 'reserved' | 'empty'
+
+    # Optional metadata
+    weight_kg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    batch_id: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    __table_args__ = (
+        Index("ix_inventory_cells_location_id", "location_id"),
+        Index("ix_inventory_cells_rack_id", "rack_id"),
+        Index("ix_inventory_cells_sku", "sku"),
+        Index(
+            "ix_inventory_cells_storage_type_scenario",
+            "storage_type", "scenario_index",
+        ),
+        UniqueConstraint(
+            "location_id", "scenario_index", "storage_type",
+            name="uq_inventory_cells_location_scenario_type",
+        ),
+    )
+
+    # Relationships
+    location: Mapped["StorageLocation"] = relationship(
+        "StorageLocation", back_populates="inventory_cells"
+    )
+    rack: Mapped["RackGeometry | None"] = relationship(
+        "RackGeometry", back_populates="inventory_cells"
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<InventoryCell loc={self.location_id} "
+            f"scenario={self.scenario_index} [{self.storage_type}] "
+            f"sku={self.sku} qty={self.quantity}>"
         )

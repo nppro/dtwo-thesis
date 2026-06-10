@@ -109,7 +109,7 @@ def _lookup_zone(x_center: float, y_center: float, zones: list) -> str | None:
 def _block_of_seg(seg) -> str:
     """Classify an AisleSegment as 'left' or 'right' based on its x midpoint."""
     x_mid = (seg.x_start_cm + seg.x_end_cm) / 2.0
-    return "left" if x_mid <= _BLOCK_X_THRESHOLD else "right"
+    return "left" if x_mid < _BLOCK_X_THRESHOLD else "right"
 
 
 # ── Public entry point ─────────────────────────────────────────────────────────
