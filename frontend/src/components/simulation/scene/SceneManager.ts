@@ -56,11 +56,11 @@ export class SceneManager {
   private layout!: WarehouseLayout;
 
   // Layers
-  private corridorLayer!: CorridorLayer;
+  // private corridorLayer!: CorridorLayer;
   // private zoneLayer!: ZoneLayer;
   private rackLayer!: RackLayer;
   private warehouseShellLayer!: WarehouseShellLayer;
-  private accessPointLayer!: AccessPointLayer;
+  // private accessPointLayer!: AccessPointLayer;
   private heatmapLayer!: HeatmapLayer;
   private pickerRouteLayer!: PickerRouteLayer;
   private navLayer!: NavLayer;
@@ -130,29 +130,29 @@ export class SceneManager {
     fill.position.set(-6, 5, 8);
     this.scene.add(ambient, dir, fill);
 
-    const axesHelper = new THREE.AxesHelper(5); // Tham số là độ dài của các trục (5 mét)
-    this.scene.add(axesHelper);
+    // const axesHelper = new THREE.AxesHelper(5); // Tham số là độ dài của các trục (5 mét)
+    // this.scene.add(axesHelper);
 
     // Build layers
     this.warehouseShellLayer = new WarehouseShellLayer(this.sceneRoot);
-    this.corridorLayer = new CorridorLayer(this.sceneRoot, layout);
+    // this.corridorLayer = new CorridorLayer(this.sceneRoot, layout);
     // this.zoneLayer = new ZoneLayer(this.sceneRoot, layout);
     this.rackLayer = new RackLayer(this.sceneRoot, layout);
 
-    this.accessPointLayer = new AccessPointLayer(
-      this.sceneRoot,
-      layout,
-      callbacks.onAccessPointClick,
-    );
+    // this.accessPointLayer = new AccessPointLayer(
+    //   this.sceneRoot,
+    //   layout,
+    //   callbacks.onAccessPointClick,
+    // );
     this.heatmapLayer = new HeatmapLayer(this.sceneRoot, layout);
-    this.pickerRouteLayer = new PickerRouteLayer(this.sceneRoot);
+    this.pickerRouteLayer = new PickerRouteLayer(this.sceneRoot, layout);
     this.navLayer = new NavLayer(this.sceneRoot, layout);
     this.cellLayer = new CellLayer(this.sceneRoot, callbacks.onCellSelect);
     this.reloadInventory();
 
     // Suppress unused variable warning — corridorLayer / zoneLayer build the scene in their constructors
     void this.warehouseShellLayer;
-    void this.corridorLayer;
+    // void this.corridorLayer;
     // void this.zoneLayer;
 
     // Events
@@ -224,7 +224,7 @@ export class SceneManager {
     this.controls.update();
     this.heatmapLayer.tick(t);
     this.cellLayer.tickLOD(this.camera);
-    this.accessPointLayer.tick(t);
+    // this.accessPointLayer.tick(t);
     this.renderer.render(this.scene, this.camera);
   };
 
@@ -233,7 +233,7 @@ export class SceneManager {
     this.heatmapLayer.setVisible(layers.heatmap);
     this.pickerRouteLayer.setVisible(layers.pickerRoutes);
     this.navLayer.setVisible(layers.navLayer);
-    this.accessPointLayer.setVisible(layers.accessPoints);
+    // this.accessPointLayer.setVisible(layers.accessPoints);
     // blockedZones and skuDensity are future extensions — wire when implemented
   }
 
@@ -277,6 +277,11 @@ export class SceneManager {
   // Public: pre-wave idle — render picker dots in the staging area
   showStagingIdle(): void {
     this.heatmapLayer.showStagingIdle();
+  }
+
+  // Public: advance picker head positions to the given simulation time (replay mode)
+  setReplayTime(simTimeS: number): void {
+    this.pickerRouteLayer.setReplayTime(simTimeS);
   }
 
   populateWarehouse(
@@ -412,8 +417,8 @@ export class SceneManager {
       }
 
       // Priority 2: access point spheres
-      const apHit = this.accessPointLayer.raycast(ray);
-      if (apHit) return; // handled inside AccessPointLayer (fires callback)
+      // const apHit = this.accessPointLayer.raycast(ray);
+      // if (apHit) return; // handled inside AccessPointLayer (fires callback)
 
       // Priority 3: invisible rack hit boxes
       const rackHit = this.rackLayer.raycast(ray);

@@ -2,7 +2,11 @@ import { BaseService } from "../api/BaseService";
 import type {
   WarehouseLayout,
   CongestionSnapshot,
+  CongestionReplaySnapshot,
+  AggregateSegmentCongestion,
   SimulationRun,
+  SimulationRunListResponse,
+  DemoRun,
   RunMetrics,
   RouteWaypoint,
   StorageLocationResult,
@@ -38,11 +42,53 @@ class WarehouseApiService extends BaseService {
     return data;
   }
 
-  async getSimulationRuns(limit = 20): Promise<SimulationRun[]> {
-    const { data } = await this.get<{ runs: SimulationRun[] }>(
-      `/simulation/runs?limit=${limit}&status=all`,
+  async getCongestionAt(
+    runUuid: string,
+    t: number,
+    windowS = 30,
+  ): Promise<CongestionReplaySnapshot> {
+    const { data } = await this.get<CongestionReplaySnapshot>(
+      `/warehouse/congestion/at?run_uuid=${runUuid}&t=${t}&window_s=${windowS}`,
     );
-    return data.runs;
+    return data;
+  }
+
+  async getCongestionAggregate(
+    runUuid: string,
+  ): Promise<{ segments: AggregateSegmentCongestion[] }> {
+    const { data } = await this.get<{
+      run_uuid: string;
+      segments: AggregateSegmentCongestion[];
+    }>(`/warehouse/congestion/aggregate?run_uuid=${runUuid}`);
+    return data;
+  }
+
+  async getSimulationRuns(opts: {
+    limit?: number;
+    status?: string;
+    rqTag?: string;
+    conditionLabel?: string;
+    hasData?: boolean;
+  } = {}): Promise<SimulationRunListResponse> {
+    const params = new URLSearchParams();
+    params.set("limit", String(opts.limit ?? 200));
+    params.set("status", opts.status ?? "all");
+    if (opts.rqTag) params.set("rq_tag", opts.rqTag);
+    if (opts.conditionLabel) params.set("condition_label", opts.conditionLabel);
+    if (opts.hasData) params.set("has_data", "true");
+    const { data } = await this.get<SimulationRunListResponse>(
+      `/simulation/runs?${params}`,
+    );
+    return data;
+  }
+
+  async getDemoRun(rqTag = "RQ1", conditionLabel?: string): Promise<DemoRun> {
+    const params = new URLSearchParams({ rq_tag: rqTag });
+    if (conditionLabel) params.set("condition_label", conditionLabel);
+    const { data } = await this.get<DemoRun>(
+      `/simulation/runs/demo?${params}`,
+    );
+    return data;
   }
 
   async getRunMetrics(runUuid: string): Promise<RunMetrics> {
@@ -50,6 +96,14 @@ class WarehouseApiService extends BaseService {
       `/simulation/runs/${runUuid}/metrics`,
     );
     return data;
+  }
+
+  async getRouteOperators(runUuid: string): Promise<number[]> {
+    const { data } = await this.get<{
+      run_uuid: string;
+      operator_ids: number[];
+    }>(`/warehouse/routes/${runUuid}`);
+    return data.operator_ids;
   }
 
   async getPickerRoute(

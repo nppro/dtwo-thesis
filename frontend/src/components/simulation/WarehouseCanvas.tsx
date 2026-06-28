@@ -9,6 +9,7 @@ interface WarehouseCanvasProps {
   layerVisibility:    LayerVisibility
   congestionData:     readonly AisleSegmentCongestion[] | null
   pickerRoutes:       RouteWaypoint[][]
+  replayTimeS:        number
   onCellSelect:       (label: string, rackId: string) => void
   onPickerSelect:     (segLabel: string, occupancy: number, blockingProb: number) => void
   onAccessPointClick: (label: string, belowY: number, aboveY: number) => void
@@ -20,6 +21,7 @@ export function WarehouseCanvas({
   layerVisibility,
   congestionData,
   pickerRoutes,
+  replayTimeS,
   onCellSelect,
   onPickerSelect,
   onAccessPointClick,
@@ -94,6 +96,11 @@ export function WarehouseCanvas({
   useEffect(() => {
     sceneManagerRef.current?.loadPickerRoutes(pickerRoutes)
   }, [pickerRoutes, layout, sceneManagerRef])
+
+  // Replay time — advances picker head spheres along their tube paths
+  useEffect(() => {
+    sceneManagerRef.current?.setReplayTime(replayTimeS)
+  }, [replayTimeS, sceneManagerRef])
 
   return (
     <div

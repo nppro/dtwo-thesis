@@ -132,21 +132,21 @@ export class CellLayer {
       const key = `${item.rack_id}|${item.is_front}`;
       const nSlots = slotCounts.get(key) ?? 18;
 
-      console.log(nSlots);
+      console.log(item);
 
       const CELL_W = RACK_FULL_W / nSlots;
 
       // Box fills 85 % of the slot width — leaves a visible gap between boxes.
       // Previously used magic values 44 cm (normal) and 132 cm (wide=3 sub-cols),
       // but 132 cm >> actual slot width and caused the observed overflow.
-      const boxW =
-        item.z_level >= 3 ? 46 * 3 * SCALE_FACTOR : 46 * SCALE_FACTOR;
+      const boxW = item.z_level >= 3 ? CELL_W * 0.85 * 3 : CELL_W * 0.85;
 
       // slot_index: 0-based physical column within (rack_id, is_front), ordered
       // by x_cm. Provided by the API via DENSE_RANK() window function.
       // Do NOT use scenario_index here — it encodes which CSV simulation scenario,
       // not a physical column position.
       const localX = -(RACK_FULL_W / 2) + item.slot_index * CELL_W + CELL_W / 2;
+      // const localX = -(RACK_FULL_W / 2) + (item.slot_index * 46) / 2;
 
       // Y: shelf height. z_level is 1-based; subtract 1 so ground shelf sits at y=0.
       const localY =

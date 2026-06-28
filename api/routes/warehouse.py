@@ -9,6 +9,8 @@ New endpoints (3D simulation phase):
   GET /warehouse/layout              — full static 3D scene descriptor (C1)
   GET /warehouse/congestion/live     — latest congestion state for all segments (C2)
   GET /warehouse/congestion/history  — time-series for one aisle segment (C3)
+  GET /warehouse/congestion/at       — replay snapshot at sim time t (C4)
+  GET /warehouse/congestion/aggregate — whole-run congestion footprint (C5)
   GET /warehouse/routes/{run_uuid}/{operator_id}  — picker route replay (C6)
   GET /warehouse/storage_locations   — fuzzy search + rack expansion (C7)
 
@@ -25,10 +27,13 @@ from sqlalchemy import text
 
 from api.deps import AsyncDB, CachedGraph
 from api.schemas import (
+    AggregateSegment,
     AisleHeatmapEntry,
+    CongestionAggregateResponse,
     CongestionHistoryPoint,
     CongestionHistoryResponse,
     CongestionLiveResponse,
+    CongestionReplayResponse,
     CongestionSegment,
     CorridorDescriptor,
     InventoryItem,
@@ -38,6 +43,7 @@ from api.schemas import (
     PickerWaypoint,
     RackDescriptor,
     RackSummary,
+    RouteOperatorsResponse,
     StorageLocationResult,
     StorageLocationSearchResponse,
     WarehouseDimensions,
@@ -314,12 +320,27 @@ async def get_warehouse_layout(db: AsyncDB) -> WarehouseLayoutResponse:
 # heat_level: blocking_prob < 0.3 → "low" · < 0.7 → "medium" · ≥ 0.7 → "high"
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _heat_level(blocking_prob: float) -> str:
-    if blocking_prob < 0.3:
-        return "low"
-    if blocking_prob < 0.7:
+def _heat_level(
+    blocking_prob: float,
+    occupancy: int = 0,
+    was_blocked: bool = False,
+) -> str:
+    """
+    Map congestion state to a heat bucket.
+
+    blocking_probability is the GBT predictor output and is logged as NULL in
+    congestion_logs (the simulator writes None; only the batching objective
+    consumes live predictions). With COALESCE(...) = 0.0 the probability alone
+    classifies EVERY segment "low" — so fall back to observed signals: a
+    segment whose latest event was an actual block is hot; pre-entry
+    occupancy ≥ 1 (capacity-1 narrow aisle already occupied at dispatch)
+    is contended.
+    """
+    if was_blocked or blocking_prob >= 0.7:
+        return "high"
+    if occupancy >= 1 or blocking_prob >= 0.3:
         return "medium"
-    return "high"
+    return "low"
 
 
 @router.get("/congestion/live", response_model=CongestionLiveResponse)
@@ -383,7 +404,7 @@ async def get_congestion_live(
             occupancy=int(r[5]),
             blocking_probability=float(r[6]),
             was_blocked=bool(r[7]),
-            heat_level=_heat_level(float(r[6])),
+            heat_level=_heat_level(float(r[6]), int(r[5]), bool(r[7])),
         )
         for r in rows
     ]
@@ -442,10 +463,167 @@ async def get_congestion_history(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# C4 — GET /warehouse/congestion/at?run_uuid={uuid}&t={sim_s}&window_s={s}
+# Replay scrubber: reconstruct per-segment state at an arbitrary sim time.
+# CongestionLogs are bulk-written post-run, so live WS streaming is empty for
+# fast SimPy runs — this endpoint enables deterministic post-hoc replay.
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/congestion/at", response_model=CongestionReplayResponse)
+async def get_congestion_at(
+    db: AsyncDB,
+    run_uuid: str = Query(..., description="UUID of the simulation run"),
+    t: float = Query(..., ge=0.0, description="Sim time (s) to reconstruct"),
+    window_s: float = Query(30.0, gt=0.0, description="Lookback window (s)"),
+) -> CongestionReplayResponse:
+    """
+    Replay scrubber: for each aisle segment, return its most recent
+    CongestionLog within [t - window_s, t]. Segments with no event in the
+    window are omitted (they decay naturally as the scrubber advances).
+    """
+    run_id_row = await db.execute(
+        text("SELECT id FROM simulation_runs WHERE run_uuid = :uuid"),
+        {"uuid": run_uuid},
+    )
+    run_id_val = run_id_row.scalar_one_or_none()
+    if run_id_val is None:
+        raise HTTPException(status_code=404, detail=f"run_uuid '{run_uuid}' not found")
+    run_id = int(run_id_val)
+
+    duration_row = await db.execute(
+        text(
+            "SELECT COALESCE(MAX(timestamp_sim), 0.0) FROM congestion_logs "
+            "WHERE simulation_run_id = :run_id"
+        ),
+        {"run_id": run_id},
+    )
+    total_duration_s = float(duration_row.scalar() or 0.0)
+
+    result = await db.execute(
+        text(
+            """
+            SELECT DISTINCT ON (a.label)
+                a.label            AS segment_label,
+                a.x_start_cm,
+                a.y_start_cm,
+                a.x_end_cm,
+                a.y_end_cm,
+                c.occupancy,
+                COALESCE(c.blocking_probability, 0.0) AS blocking_probability,
+                c.was_blocked
+            FROM congestion_logs c
+            JOIN aisle_segments a ON c.aisle_segment_id = a.id
+            WHERE c.simulation_run_id = :run_id
+              AND c.timestamp_sim BETWEEN :t_min AND :t
+            ORDER BY a.label, c.timestamp_sim DESC
+            """
+        ),
+        {"run_id": run_id, "t_min": max(0.0, t - window_s), "t": t},
+    )
+    segments = [
+        CongestionSegment(
+            segment_label=str(r[0]),
+            x_start_cm=float(r[1]),
+            y_start_cm=float(r[2]),
+            x_end_cm=float(r[3]),
+            y_end_cm=float(r[4]),
+            occupancy=int(r[5]),
+            blocking_probability=float(r[6]),
+            was_blocked=bool(r[7]),
+            heat_level=_heat_level(float(r[6]), int(r[5]), bool(r[7])),
+        )
+        for r in result.fetchall()
+    ]
+
+    return CongestionReplayResponse(
+        run_uuid=run_uuid,
+        sim_time_s=t,
+        total_duration_s=total_duration_s,
+        segments=segments,
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# C5 — GET /warehouse/congestion/aggregate?run_uuid={uuid}
+# Whole-run congestion footprint per segment (uuid-keyed variant of
+# /warehouse/heatmap/{run_id}, consumed by the 3D aggregate heatmap view).
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/congestion/aggregate", response_model=CongestionAggregateResponse)
+async def get_congestion_aggregate(
+    db: AsyncDB,
+    run_uuid: str = Query(..., description="UUID of the simulation run"),
+) -> CongestionAggregateResponse:
+    """
+    Aggregate congestion_index per segment over the whole run:
+    SUM(was_blocked) / COUNT(*). Empty segments list if no logs exist.
+    """
+    result = await db.execute(
+        text(
+            """
+            SELECT a.label,
+                   SUM(CASE WHEN cl.was_blocked THEN 1 ELSE 0 END) AS total_blocks,
+                   COUNT(*)                                        AS total_picks
+            FROM congestion_logs cl
+            JOIN aisle_segments a ON cl.aisle_segment_id = a.id
+            JOIN simulation_runs sr ON cl.simulation_run_id = sr.id
+            WHERE sr.run_uuid = :uuid
+            GROUP BY a.label
+            ORDER BY a.label
+            """
+        ),
+        {"uuid": run_uuid},
+    )
+    segments: list[AggregateSegment] = []
+    for r in result.fetchall():
+        total_blocks = int(r[1])
+        total_picks = int(r[2])
+        ci = total_blocks / total_picks if total_picks > 0 else 0.0
+        segments.append(
+            AggregateSegment(
+                segment_label=str(r[0]),
+                congestion_index=ci,
+                total_blocks=total_blocks,
+                total_picks=total_picks,
+                heat_level="low" if ci < 0.10 else "medium" if ci < 0.25 else "high",
+            )
+        )
+
+    return CongestionAggregateResponse(run_uuid=run_uuid, segments=segments)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # C6 — GET /warehouse/routes/{run_uuid}/{operator_id}
 # Picker trajectory waypoints for TubeGeometry route replay in Three.js.
 # Returns HTTP 200 with empty waypoints array if no routes recorded yet.
 # ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/routes/{run_uuid}", response_model=RouteOperatorsResponse)
+async def list_route_operators(
+    run_uuid: str,
+    db: AsyncDB,
+) -> RouteOperatorsResponse:
+    """
+    Return the distinct operator IDs that have recorded routes for this run.
+
+    The frontend calls this first, then fetches each operator's waypoints —
+    operator IDs are dataset-specific (e.g. 25–47), not a fixed 1–22 range.
+    """
+    result = await db.execute(
+        text(
+            """
+            SELECT DISTINCT pr.operator_id
+            FROM picker_routes pr
+            JOIN simulation_runs sr ON pr.simulation_run_id = sr.id
+            WHERE sr.run_uuid = :uuid
+            ORDER BY pr.operator_id
+            """
+        ),
+        {"uuid": run_uuid},
+    )
+    operator_ids = [int(r[0]) for r in result.fetchall()]
+    return RouteOperatorsResponse(run_uuid=run_uuid, operator_ids=operator_ids)
+
 
 @router.get("/routes/{run_uuid}/{operator_id}", response_model=PickerRouteResponse)
 async def get_picker_route(

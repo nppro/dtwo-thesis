@@ -34,6 +34,7 @@ from sqlalchemy import select, text
 from agents.batching import compute_aisle_features_snapshot
 from api.deps import AsyncDB, CachedGraph, CachedPredictor
 from api.schemas import (
+    DemoRunResponse,
     MetricSummary,
     RunMetricsResponse,
     SimulationMetricsResponse,
@@ -52,7 +53,7 @@ from db.models import (
 )
 from config import MODEL_PATH
 from db.session import SyncSessionLocal
-from simulation.replication_runner import ReplicationConfig, aggregate_metrics, run_replications
+from simulation.warehouse_env import run_wave_simulation
 
 logger = logging.getLogger("dtwo.api.simulation")
 
@@ -132,34 +133,87 @@ def _run_simulation_sync(
             from simulation.warehouse_graph import build_graph
             G = build_graph(session)
 
-            # ── Run one replication ────────────────────────────────────────────
-            config = ReplicationConfig(
-                rq_tag=rq_tag,
-                condition_label=condition_label,
-                batching_algo=batching_algo,
-                routing_algo=routing_algo,
-                wave_release_strategy="fixed_10min",
-                congestion_penalty_weight=congestion_penalty_weight,
-                edge_inflation_factor=edge_inflation_factor,
-                dataset="footwear",
-                n_replications=1,
-                random_seed_base=1000,
+            # Load predictor if available
+            predictor = None
+            if MODEL_PATH.exists():
+                from agents.congestion_predictor import CongestionPredictor
+                predictor = CongestionPredictor(model_path=MODEL_PATH)
+
+            # Build batches for the single wave
+            from agents.batching import (
+                form_fcfs_batches,
+                form_static_penalty_batches,
+                form_posthoc_penalty_batches,
+                form_congestion_aware_batches,
             )
 
-            predictor_path = MODEL_PATH if MODEL_PATH.exists() else None
+            wave_pick_map = pick_location_map.get(wave_id, {})
+            wave_op_map   = operator_id_map.get(wave_id, {})
+            wa_ids        = list(wave_pick_map.keys())
+            wave_qty_map  = quantity_map.get(wave_id, {})
 
-            results = run_replications(
-                config=config,
-                wave_ids=[wave_id],
+            class _WA:
+                def __init__(self, wa_id: int, qty: int, original_location: str) -> None:
+                    self.id = wa_id
+                    self.quantity_to_pick = qty
+                    self.original_location = original_location
+
+            proxy_was = [
+                _WA(wa_id, wave_qty_map.get(wa_id, 1), wave_pick_map.get(wa_id, ""))
+                for wa_id in wa_ids
+            ]
+
+            wave_aisle_features = aisle_features_map.get(wave_id, {}) if aisle_features_map else {}
+
+            if batching_algo == "fcfs":
+                batches = form_fcfs_batches(proxy_was)
+            elif batching_algo == "static_penalty":
+                batches = form_static_penalty_batches(
+                    wave_assignments=proxy_was,
+                    aisle_features=wave_aisle_features,
+                    penalty_weight=congestion_penalty_weight,
+                    location_aisle_map=location_aisle_map,
+                )
+            elif batching_algo == "posthoc_penalty":
+                batches = form_posthoc_penalty_batches(
+                    wave_assignments=proxy_was,
+                    predictor=predictor,
+                    aisle_features=wave_aisle_features,
+                    location_aisle_map=location_aisle_map,
+                ) if predictor else form_fcfs_batches(proxy_was)
+            elif batching_algo == "ml_predictive":
+                batches = form_congestion_aware_batches(
+                    wave_assignments=proxy_was,
+                    predictor=predictor,
+                    aisle_features=wave_aisle_features,
+                    G=G,
+                    penalty_weight=congestion_penalty_weight,
+                    location_aisle_map=location_aisle_map,
+                ) if predictor else form_fcfs_batches(proxy_was)
+            else:
+                batches = form_fcfs_batches(proxy_was)
+
+            static_feature_dicts = None
+            if routing_algo == "congestion_aware" and wave_aisle_features:
+                static_feature_dicts = {
+                    label: af.to_dict() for label, af in wave_aisle_features.items()
+                }
+
+            # Run simulation directly with this run's ID so congestion_logs
+            # reference the correct simulation_run_id.
+            metrics = run_wave_simulation(
+                wave_id=wave_id,
+                simulation_run_id=run_id,
                 session=session,
                 G=G,
+                batches=batches,
+                pick_location_map=wave_pick_map,
                 aisle_segment_map=aisle_segment_map,
-                pick_location_map=dict(pick_location_map),
-                operator_id_map=dict(operator_id_map),
-                quantity_map=dict(quantity_map),
-                predictor_path=predictor_path,
-                aisle_features_map=aisle_features_map,
-                location_aisle_map=location_aisle_map,
+                operator_id_map=wave_op_map,
+                routing_strategy=routing_algo,
+                estimated_wait_time_s=3.0,
+                predictor=predictor if routing_algo == "congestion_aware" else None,
+                static_feature_dicts=static_feature_dicts,
             )
 
             # ── Persist metrics ────────────────────────────────────────────────
@@ -173,18 +227,16 @@ def _run_simulation_sync(
                 "wave_balance_score":       "fraction",
             }
 
-            if results:
-                row = results[0]
-                for metric_name, unit in _METRIC_UNITS.items():
-                    if metric_name in row:
-                        session.add(
-                            SimulationMetric(
-                                run_id=run_id,
-                                metric_name=metric_name,
-                                value=float(row[metric_name]),
-                                unit=unit,
-                            )
+            for metric_name, unit in _METRIC_UNITS.items():
+                if metric_name in metrics:
+                    session.add(
+                        SimulationMetric(
+                            run_id=run_id,
+                            metric_name=metric_name,
+                            value=float(metrics[metric_name]),
+                            unit=unit,
                         )
+                    )
 
             # ── Mark completed ─────────────────────────────────────────────────
             run_row = session.get(SimulationRun, run_id)
@@ -406,21 +458,34 @@ async def get_simulation_metrics(
 async def list_simulation_runs(
     db: AsyncDB,
     limit: int = Query(default=20, ge=1, le=500, description="Max runs to return"),
-    status: str = Query(default="all", description="Filter by status: all | completed | running | failed | pending"),
+    status: str = Query(default="all", description="Filter: all | completed | running | failed | pending"),
+    rq_tag: str | None = Query(default=None, description="Filter by rq_tag, e.g. 'RQ1'"),
+    condition_label: str | None = Query(default=None, description="Filter by condition_label"),
+    has_data: bool = Query(default=False, description="When true, only return runs with congestion_logs"),
 ) -> SimulationRunListResponse:
     """
-    Return a paginated list of simulation runs with joined metrics.
+    Paginated list of simulation runs with data-availability flags.
 
-    Joins simulation_metrics to pull fulfillment_time_s and congestion_index
-    for each completed run.  Ordered by started_at DESC (newest first).
+    Each item includes has_congestion_data / has_route_data so the frontend
+    knows which run_uuids are ready for immediate 3D replay without re-running
+    the simulation.  Use has_data=true to filter to replay-ready runs only.
     """
-    # Build status filter clause
-    if status == "all":
-        status_clause = ""
-        params: dict = {"limit": limit}
-    else:
-        status_clause = "WHERE sr.status = :status"
-        params = {"limit": limit, "status": status}
+    clauses = []
+    params: dict = {"limit": limit}
+
+    if status != "all":
+        clauses.append("sr.status = :status")
+        params["status"] = status
+    if rq_tag:
+        clauses.append("sr.rq_tag = :rq_tag")
+        params["rq_tag"] = rq_tag
+    if condition_label:
+        clauses.append("sr.condition_label = :condition_label")
+        params["condition_label"] = condition_label
+    if has_data:
+        clauses.append("clog_counts.clog_count > 0")
+
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
 
     result = await db.execute(
         text(
@@ -434,21 +499,51 @@ async def list_simulation_runs(
                 sr.finished_at,
                 sr.replication_index,
                 sr.dataset,
-                ft.value  AS fulfillment_time_s,
-                ci.value  AS congestion_index
+                ft.value                        AS fulfillment_time_s,
+                ci.value                        AS congestion_index,
+                COALESCE(clog_counts.clog_count,  0) AS clog_count,
+                COALESCE(route_counts.route_count, 0) AS route_count
             FROM simulation_runs sr
             LEFT JOIN simulation_metrics ft ON ft.run_id = sr.id
                 AND ft.metric_name = 'fulfillment_time_s'
             LEFT JOIN simulation_metrics ci ON ci.run_id = sr.id
                 AND ci.metric_name = 'congestion_index'
-            {status_clause}
-            ORDER BY sr.started_at DESC NULLS LAST
+            LEFT JOIN (
+                SELECT simulation_run_id, COUNT(*) AS clog_count
+                FROM congestion_logs
+                GROUP BY simulation_run_id
+            ) clog_counts ON clog_counts.simulation_run_id = sr.id
+            LEFT JOIN (
+                SELECT simulation_run_id, COUNT(*) AS route_count
+                FROM picker_routes
+                GROUP BY simulation_run_id
+            ) route_counts ON route_counts.simulation_run_id = sr.id
+            {where}
+            ORDER BY (COALESCE(route_counts.route_count, 0) > 0) DESC,
+                     sr.started_at DESC NULLS LAST
             LIMIT :limit
             """
         ),
         params,
     )
     rows = result.fetchall()
+
+    # Total count (without LIMIT)
+    count_result = await db.execute(
+        text(
+            f"""
+            SELECT COUNT(*)
+            FROM simulation_runs sr
+            LEFT JOIN (
+                SELECT simulation_run_id, COUNT(*) AS clog_count
+                FROM congestion_logs GROUP BY simulation_run_id
+            ) clog_counts ON clog_counts.simulation_run_id = sr.id
+            {where}
+            """
+        ),
+        {k: v for k, v in params.items() if k != "limit"},
+    )
+    total = int(count_result.scalar() or 0)
 
     runs = [
         SimulationRunListItem(
@@ -462,11 +557,121 @@ async def list_simulation_runs(
             dataset=str(r[7]),
             fulfillment_time_s=float(r[8]) if r[8] is not None else None,
             congestion_index=float(r[9]) if r[9] is not None else None,
+            has_congestion_data=int(r[10]) > 0,
+            has_route_data=int(r[11]) > 0,
+            congestion_log_count=int(r[10]),
+            route_waypoint_count=int(r[11]),
         )
         for r in rows
     ]
 
-    return SimulationRunListResponse(runs=runs)
+    return SimulationRunListResponse(total=total, runs=runs)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GET /simulation/runs/demo
+# Returns the best pre-run UUID for immediate 3D replay.
+# Picks the completed run with the most congestion_logs (most data-rich).
+# Registered BEFORE /runs/{run_uuid}/metrics to avoid route shadowing.
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/runs/demo", response_model=DemoRunResponse)
+async def get_demo_run(
+    db: AsyncDB,
+    rq_tag: str = Query(default="RQ1", description="Prefer runs with this rq_tag"),
+    condition_label: str | None = Query(default=None, description="Prefer this condition_label"),
+) -> DemoRunResponse:
+    """
+    Return the best pre-run simulation UUID for 3D replay — no simulation needed.
+
+    Selects the completed run that has the most congestion_logs for the requested
+    rq_tag (and optionally condition_label).  Falls back to any completed run
+    with data if no match for the requested tag.
+    """
+    params: dict = {"rq_tag": rq_tag}
+    preferred_clause = "AND sr.rq_tag = :rq_tag"
+    if condition_label:
+        preferred_clause += " AND sr.condition_label = :condition_label"
+        params["condition_label"] = condition_label
+
+    row = (await db.execute(
+        text(
+            f"""
+            SELECT
+                sr.run_uuid,
+                sr.rq_tag,
+                sr.condition_label,
+                sr.replication_index,
+                COUNT(cl.id)  AS clog_count,
+                COALESCE((SELECT COUNT(*) FROM picker_routes pr
+                           WHERE pr.simulation_run_id = sr.id), 0) AS route_count,
+                ft.value      AS fulfillment_time_s,
+                ci.value      AS congestion_index
+            FROM simulation_runs sr
+            JOIN congestion_logs cl ON cl.simulation_run_id = sr.id
+            LEFT JOIN simulation_metrics ft ON ft.run_id = sr.id
+                AND ft.metric_name = 'fulfillment_time_s'
+            LEFT JOIN simulation_metrics ci ON ci.run_id = sr.id
+                AND ci.metric_name = 'congestion_index'
+            WHERE sr.status = 'completed'
+              {preferred_clause}
+            GROUP BY sr.id, ft.value, ci.value
+            ORDER BY (COALESCE((SELECT COUNT(*) FROM picker_routes pr2
+                       WHERE pr2.simulation_run_id = sr.id), 0) > 0) DESC,
+                     clog_count DESC
+            LIMIT 1
+            """
+        ),
+        params,
+    )).fetchone()
+
+    if row is None:
+        # Fallback: any completed run with data
+        row = (await db.execute(
+            text(
+                """
+                SELECT
+                    sr.run_uuid,
+                    sr.rq_tag,
+                    sr.condition_label,
+                    sr.replication_index,
+                    COUNT(cl.id)  AS clog_count,
+                    COALESCE((SELECT COUNT(*) FROM picker_routes pr
+                               WHERE pr.simulation_run_id = sr.id), 0) AS route_count,
+                    ft.value      AS fulfillment_time_s,
+                    ci.value      AS congestion_index
+                FROM simulation_runs sr
+                JOIN congestion_logs cl ON cl.simulation_run_id = sr.id
+                LEFT JOIN simulation_metrics ft ON ft.run_id = sr.id
+                    AND ft.metric_name = 'fulfillment_time_s'
+                LEFT JOIN simulation_metrics ci ON ci.run_id = sr.id
+                    AND ci.metric_name = 'congestion_index'
+                WHERE sr.status = 'completed'
+                GROUP BY sr.id, ft.value, ci.value
+                ORDER BY (COALESCE((SELECT COUNT(*) FROM picker_routes pr2
+                           WHERE pr2.simulation_run_id = sr.id), 0) > 0) DESC,
+                         clog_count DESC
+                LIMIT 1
+                """
+            ),
+        )).fetchone()
+
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No completed simulation runs with congestion data found. Run a simulation first.",
+        )
+
+    return DemoRunResponse(
+        run_uuid=str(row[0]),
+        rq_tag=str(row[1]),
+        condition_label=str(row[2]) if row[2] else None,
+        replication_index=int(row[3]),
+        congestion_log_count=int(row[4]),
+        route_waypoint_count=int(row[5]),
+        fulfillment_time_s=float(row[6]) if row[6] is not None else None,
+        congestion_index=float(row[7]) if row[7] is not None else None,
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════════════

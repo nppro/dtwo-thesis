@@ -318,6 +318,29 @@ class CongestionHistoryResponse(BaseModel):
     history: list[CongestionHistoryPoint]
 
 
+class CongestionReplayResponse(BaseModel):
+    """GET /warehouse/congestion/at — last-known state per segment at sim time t."""
+    run_uuid: str
+    sim_time_s: float          # requested t
+    total_duration_s: float    # MAX(timestamp_sim) — scrubber range
+    segments: list[CongestionSegment]
+
+
+class AggregateSegment(BaseModel):
+    """Whole-run congestion statistics for one aisle segment."""
+    segment_label: str
+    congestion_index: float    # SUM(was_blocked) / COUNT(*)
+    total_blocks: int
+    total_picks: int
+    heat_level: str            # "low" | "medium" | "high"
+
+
+class CongestionAggregateResponse(BaseModel):
+    """GET /warehouse/congestion/aggregate — whole-run congestion footprint."""
+    run_uuid: str
+    segments: list[AggregateSegment]
+
+
 class SimulationRunListItem(BaseModel):
     """One item in GET /simulation/runs list."""
     run_uuid: str
@@ -330,11 +353,28 @@ class SimulationRunListItem(BaseModel):
     congestion_index: float | None
     replication_index: int
     dataset: str
+    has_congestion_data: bool = False
+    has_route_data: bool = False
+    congestion_log_count: int = 0
+    route_waypoint_count: int = 0
 
 
 class SimulationRunListResponse(BaseModel):
     """GET /simulation/runs."""
+    total: int
     runs: list[SimulationRunListItem]
+
+
+class DemoRunResponse(BaseModel):
+    """GET /simulation/runs/demo — best pre-run UUID for 3D replay."""
+    run_uuid: str
+    rq_tag: str
+    condition_label: str | None
+    replication_index: int
+    congestion_log_count: int
+    route_waypoint_count: int
+    fulfillment_time_s: float | None
+    congestion_index: float | None
 
 
 class RunMetricsResponse(BaseModel):
@@ -360,6 +400,12 @@ class PickerRouteResponse(BaseModel):
     """GET /warehouse/routes/{run_uuid}/{operator_id}."""
     operator_id: int
     waypoints: list[PickerWaypoint]
+
+
+class RouteOperatorsResponse(BaseModel):
+    """GET /warehouse/routes/{run_uuid} — operator IDs with recorded routes."""
+    run_uuid: str
+    operator_ids: list[int]
 
 
 class StorageLocationResult(BaseModel):

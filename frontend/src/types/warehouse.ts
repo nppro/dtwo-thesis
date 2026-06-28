@@ -118,14 +118,34 @@ export type WebSocketMessage =
 export interface SimulationRun {
   readonly run_uuid: string;
   readonly rq_tag: string;
-  readonly condition_label: string;
+  readonly condition_label: string | null;
   readonly status: "running" | "completed" | "failed" | "pending";
-  readonly started_at: string;
+  readonly started_at: string | null;
   readonly finished_at: string | null;
   readonly fulfillment_time_s: number | null;
   readonly congestion_index: number | null;
   readonly replication_index: number;
   readonly dataset: string;
+  readonly has_congestion_data: boolean;
+  readonly has_route_data: boolean;
+  readonly congestion_log_count: number;
+  readonly route_waypoint_count: number;
+}
+
+export interface SimulationRunListResponse {
+  readonly total: number;
+  readonly runs: readonly SimulationRun[];
+}
+
+export interface DemoRun {
+  readonly run_uuid: string;
+  readonly rq_tag: string;
+  readonly condition_label: string | null;
+  readonly replication_index: number;
+  readonly congestion_log_count: number;
+  readonly route_waypoint_count: number;
+  readonly fulfillment_time_s: number | null;
+  readonly congestion_index: number | null;
 }
 
 export interface RunMetrics {
@@ -185,6 +205,24 @@ export interface InventorySnapshotResponse {
   readonly total_items: number;
   readonly items: readonly InventoryItem[];
 }
+
+export interface CongestionReplaySnapshot {
+  readonly run_uuid: string;
+  readonly sim_time_s: number;
+  readonly total_duration_s: number;
+  readonly segments: readonly AisleSegmentCongestion[];
+}
+
+export interface AggregateSegmentCongestion {
+  readonly segment_label: string;
+  readonly congestion_index: number;
+  readonly total_blocks: number;
+  readonly total_picks: number;
+  readonly heat_level: "low" | "medium" | "high";
+}
+
+// Which data source drives the 3D congestion visuals
+export type CongestionViewMode = "live" | "replay" | "aggregate";
 
 // Layer visibility state — drives Three.js Group.visible
 export interface LayerVisibility {

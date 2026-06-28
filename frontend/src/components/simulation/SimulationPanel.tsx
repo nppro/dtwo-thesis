@@ -8,13 +8,14 @@ import { BottleneckPanel }    from './ui/BottleneckPanel'
 import { ItemSearchBox }      from './ui/ItemSearchBox'
 import { SelectedItemPanel }  from './ui/SelectedItemPanel'
 import { AlertToasts }        from './ui/AlertToasts'
+import { ReplayControls }     from './ui/ReplayControls'
 import { useSimulationWebSocket } from '../../hooks/useSimulationWebSocket'
 import { useCongestion }      from '../../hooks/useCongestion'
+import { useSimulationRuns, useDemoRun } from '../../hooks/useSimulationRuns'
 import { SceneManager }       from './scene/SceneManager'
 import { warehouseApi }       from '../../services/modules/WarehouseApiService'
-import type { LayerVisibility, StorageLocationResult, AisleSegmentCongestion, RouteWaypoint } from '../../types/warehouse'
+import type { LayerVisibility, StorageLocationResult, AisleSegmentCongestion, RouteWaypoint, CongestionViewMode } from '../../types/warehouse'
 
-const MAX_OPERATOR_ID = 22
 
 interface SegmentCoords {
   x_start_cm: number
@@ -55,6 +56,18 @@ export function SimulationPanel({
   const [selectedPicker, setSelectedPicker] = useState<SelectedPickerInfo | null>(null)
   const [pickerRoutes, setPickerRoutes] = useState<RouteWaypoint[][]>([])
   const [controlsOpen, setControlsOpen] = useState(true)
+
+  // Congestion view mode + replay/aggregate state
+  const [viewMode, setViewMode] = useState<CongestionViewMode>('live')
+  const [replayT, setReplayT] = useState(0)
+  const [replayDuration, setReplayDuration] = useState(0)
+  const [replayPlaying, setReplayPlaying] = useState(false)
+  const [replaySegments, setReplaySegments] =
+    useState<readonly AisleSegmentCongestion[] | null>(null)
+  const [aggregateSegments, setAggregateSegments] =
+    useState<readonly AisleSegmentCongestion[] | null>(null)
+  // Monotonic request id — discards out-of-order replay snapshot responses
+  const replayReqRef = useRef(0)
   const [metricsOpen, setMetricsOpen] = useState(false)
   const [bottlenecksOpen, setBottlenecksOpen] = useState(false)
 
@@ -70,8 +83,54 @@ export function SimulationPanel({
 
   const { wsState, alerts, isConnected } = useSimulationWebSocket(runUuid)
 
-  // Fallback poll when WebSocket is not connected
-  const { data: polledCongestion } = useCongestion(runUuid, !isConnected)
+  // Auto-select the best pre-run demo UUID on first load (before user picks anything)
+  const { data: demoRun } = useDemoRun('RQ1')
+  useEffect(() => {
+    if (runUuid || !demoRun) return
+    setRunUuid(demoRun.run_uuid)
+  }, [demoRun, runUuid])
+
+  // Run list is cached by react-query (shared with SimRunSelector) — used to
+  // detect completed runs, which have no live stream to show.
+  const { data: runs } = useSimulationRuns()
+  const selectedRunStatus = runs?.find(r => r.run_uuid === runUuid)?.status ?? null
+
+  // Prefetch replay duration as soon as a run is selected (any mode) so the
+  // Play button is usable immediately. Completed runs auto-switch to Replay:
+  // their WebSocket closes right after connect, so Live mode would show
+  // nothing but idle staging dots.
+  useEffect(() => {
+    if (!runUuid) return
+    let cancelled = false
+    warehouseApi
+      .getCongestionAt(runUuid, 0)
+      .then(snap => {
+        if (cancelled) return
+        setReplayDuration(snap.total_duration_s)
+        // Prime the segment coordinate cache so aggregate mode (which has no
+        // coordinates of its own) can position heat planes immediately.
+        const cache = segmentCoordCacheRef.current
+        for (const seg of snap.segments) {
+          cache.set(seg.segment_label, {
+            x_start_cm: seg.x_start_cm,
+            y_start_cm: seg.y_start_cm,
+            x_end_cm:   seg.x_end_cm,
+            y_end_cm:   seg.y_end_cm,
+          })
+        }
+        if (snap.total_duration_s > 0 && selectedRunStatus === 'completed') {
+          setViewMode('replay')
+        }
+      })
+      .catch(err => console.warn('[Replay] duration prefetch failed', err))
+    return () => { cancelled = true }
+  }, [runUuid, selectedRunStatus])
+
+  // Fallback poll when WebSocket is not connected — live mode only
+  const { data: polledCongestion } = useCongestion(
+    runUuid,
+    !isConnected && viewMode === 'live',
+  )
 
   // Segment coordinate cache — WS state_update messages omit x/y coordinates,
   // so we remember them from the first successful poll response. Stored in a
@@ -91,9 +150,82 @@ export function SimulationPanel({
     }
   }, [polledCongestion])
 
-  // Prefer live WS data (enriched with cached coordinates); fall back to
-  // polled snapshot; default to null (pre-wave → pickers idle in staging)
+  // Replay clock — advances replayT while playing, pauses at the end
+  useEffect(() => {
+    if (!replayPlaying || replayDuration <= 0) return
+    const id = window.setInterval(() => {
+      setReplayT(prev => {
+        const next = prev + Math.max(replayDuration / 120, 1)
+        if (next >= replayDuration) {
+          setReplayPlaying(false)
+          return replayDuration
+        }
+        return next
+      })
+    }, 250)
+    return () => window.clearInterval(id)
+  }, [replayPlaying, replayDuration])
+
+  // Replay snapshot fetch — re-runs on every scrub/tick
+  useEffect(() => {
+    if (viewMode !== 'replay' || !runUuid) {
+      setReplaySegments(null)
+      return
+    }
+    const reqId = ++replayReqRef.current
+    warehouseApi
+      .getCongestionAt(runUuid, replayT)
+      .then(snap => {
+        if (replayReqRef.current !== reqId) return // stale response
+        setReplayDuration(snap.total_duration_s)
+        setReplaySegments(snap.segments)
+      })
+      .catch(err => console.warn('[Replay] snapshot fetch failed', err))
+  }, [viewMode, runUuid, replayT])
+
+  // Aggregate footprint fetch — once per run/mode entry
+  useEffect(() => {
+    if (viewMode !== 'aggregate' || !runUuid) {
+      setAggregateSegments(null)
+      return
+    }
+    let cancelled = false
+    warehouseApi
+      .getCongestionAggregate(runUuid)
+      .then(res => {
+        if (cancelled) return
+        // Map whole-run statistics onto the live segment shape. The aggregate
+        // endpoint returns no coordinates, so enrich from the segment
+        // coordinate cache (primed by the duration prefetch / live polls) —
+        // without coordinates HeatmapLayer cannot position the heat planes.
+        const cache = segmentCoordCacheRef.current
+        setAggregateSegments(
+          res.segments.map((s): AisleSegmentCongestion => {
+            const coords = cache.get(s.segment_label)
+            return {
+              segment_label: s.segment_label,
+              x_start_cm: coords?.x_start_cm ?? 0,
+              y_start_cm: coords?.y_start_cm ?? 0,
+              x_end_cm:   coords?.x_end_cm   ?? 0,
+              y_end_cm:   coords?.y_end_cm   ?? 0,
+              occupancy: 0,
+              blocking_probability: s.congestion_index,
+              was_blocked: s.heat_level === 'high',
+              heat_level: s.heat_level,
+            }
+          }),
+        )
+      })
+      .catch(err => console.warn('[Aggregate] fetch failed', err))
+    return () => { cancelled = true }
+  }, [viewMode, runUuid])
+
+  // Data source switch: replay scrubber / aggregate footprint / live
+  // (WS enriched with cached coordinates, falling back to polled snapshot).
+  // null → pre-wave → pickers idle in staging.
   const congestionData: readonly AisleSegmentCongestion[] | null = useMemo(() => {
+    if (viewMode === 'replay') return replaySegments
+    if (viewMode === 'aggregate') return aggregateSegments
     if (wsState?.pickers_in_aisles) {
       const cache = segmentCoordCacheRef.current
       return wsState.pickers_in_aisles.map((ws): AisleSegmentCongestion => {
@@ -105,32 +237,48 @@ export function SimulationPanel({
           x_end_cm:   coords?.x_end_cm   ?? 0,
           y_end_cm:   coords?.y_end_cm   ?? 0,
           was_blocked: ws.blocking_probability > 0.7,
-          heat_level: ws.blocking_probability < 0.3 ? 'low'
-                    : ws.blocking_probability < 0.7 ? 'medium' : 'high',
+          // Mirror backend _heat_level(): blocking_probability is often 0
+          // (predictor output is not logged), so occupancy must contribute
+          heat_level: ws.blocking_probability >= 0.7 ? 'high'
+                    : ws.occupancy >= 1 || ws.blocking_probability >= 0.3 ? 'medium'
+                    : 'low',
         }
       })
     }
     return polledCongestion?.segments ?? null
-  }, [wsState, polledCongestion])
+  }, [viewMode, replaySegments, aggregateSegments, wsState, polledCongestion])
 
   // Fetch picker routes for operators 1–22 when a run is selected.
   // Promise.allSettled — not every operator participates in every run.
   useEffect(() => {
     setPickerRoutes([])
     setSelectedPicker(null)
+    // Reset replay state — duration belongs to the previous run
+    setReplayT(0)
+    setReplayPlaying(false)
+    setReplayDuration(0)
     if (!runUuid) return
     let cancelled = false
 
-    const operatorIds = Array.from({ length: MAX_OPERATOR_ID }, (_, i) => i + 1)
-    Promise.allSettled(operatorIds.map(id => warehouseApi.getPickerRoute(runUuid, id)))
+    // Resolve actual operator IDs for this run first — they're dataset-
+    // specific (e.g. 25–47), not a fixed 1–22 range.
+    warehouseApi
+      .getRouteOperators(runUuid)
+      .then(operatorIds => {
+        if (cancelled || operatorIds.length === 0) return []
+        return Promise.allSettled(
+          operatorIds.map(id => warehouseApi.getPickerRoute(runUuid, id)),
+        )
+      })
       .then(results => {
-        if (cancelled) return
+        if (cancelled || !Array.isArray(results)) return
         const routes = results
           .filter((r): r is PromiseFulfilledResult<RouteWaypoint[]> => r.status === 'fulfilled')
           .map(r => r.value)
           .filter(waypoints => waypoints.length > 0)
         setPickerRoutes(routes)
       })
+      .catch(err => console.warn('[Routes] fetch failed', err))
 
     return () => { cancelled = true }
   }, [runUuid])
@@ -171,11 +319,15 @@ export function SimulationPanel({
           <div>
             <h2 className="text-base font-semibold text-foreground">{title}</h2>
             <p className="text-sm text-muted">
-              {isConnected
-                ? 'Live stream active'
-                : runUuid
-                  ? 'Polling fallback'
-                  : 'Select a run to begin'}
+              {!runUuid
+                ? 'Select a run to begin'
+                : viewMode === 'replay'
+                  ? 'Replay'
+                  : viewMode === 'aggregate'
+                    ? 'Aggregate footprint'
+                    : isConnected
+                      ? 'Live stream active'
+                      : 'Polling fallback'}
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -208,6 +360,18 @@ export function SimulationPanel({
               />
             </label>
           ))}
+          <div className="ml-2 border-l border-card-border pl-3">
+            <ReplayControls
+              mode={viewMode}
+              onModeChange={setViewMode}
+              t={replayT}
+              duration={replayDuration}
+              playing={replayPlaying}
+              onSeek={t => { setReplayPlaying(false); setReplayT(t) }}
+              onPlayToggle={() => setReplayPlaying(p => !p)}
+              disabled={!runUuid}
+            />
+          </div>
           {runUuid && (
             <div className="ml-auto">
               <LiveMetricsStrip runUuid={runUuid} />
@@ -227,6 +391,7 @@ export function SimulationPanel({
           layerVisibility={layers}
           congestionData={congestionData}
           pickerRoutes={pickerRoutes}
+          replayTimeS={replayT}
           onCellSelect={handleCellSelect}
           onPickerSelect={handlePickerSelect}
           onAccessPointClick={handleAccessPointClick}
@@ -275,6 +440,18 @@ export function SimulationPanel({
                       />
                     </label>
                   ))}
+                </div>
+                <div className="mt-2 border-t border-white/70 pt-2">
+                  <ReplayControls
+                    mode={viewMode}
+                    onModeChange={setViewMode}
+                    t={replayT}
+                    duration={replayDuration}
+                    playing={replayPlaying}
+                    onSeek={t => { setReplayPlaying(false); setReplayT(t) }}
+                    onPlayToggle={() => setReplayPlaying(p => !p)}
+                    disabled={!runUuid}
+                  />
                 </div>
               </div>
             )}

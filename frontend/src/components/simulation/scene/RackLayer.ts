@@ -12,6 +12,7 @@ import {
   WarehouseBounds,
   convertApiToWorld,
   getWarehouseBounds,
+  getZoneVisualCenterX,
 } from "./SceneCoordinates";
 
 const ZONE_COLORS: Record<string, number> = {
@@ -375,24 +376,10 @@ export class RackLayer {
       zoneByKey[zone.zone_key] = zone;
     }
 
-    let extraRackOffsetWidth = 0;
-
-    switch (zoneKey) {
-      case "left_upper":
-      case "left_lower":
-        extraRackOffsetWidth = AISLE_WIDTH * 2.5;
-        break;
-      case "right_lower":
-        extraRackOffsetWidth = DRAWING_RACK_FULL_WIDTH + 154;
-        break;
-      default:
-        break;
-    }
-
+    // Shared with PickerRouteLayer / HeatmapLayer via SceneCoordinates so the
+    // dataset→drawing transform stays consistent across all layers.
     return convertApiToWorld(
-      zoneByKey[zoneKey].x_min_cm +
-        zoneByKey[zoneKey].x_max_cm / 2 +
-        extraRackOffsetWidth,
+      getZoneVisualCenterX(zoneByKey[zoneKey]),
       y_cm,
       getWarehouseBounds(),
     );

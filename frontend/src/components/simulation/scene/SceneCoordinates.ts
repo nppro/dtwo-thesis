@@ -1,5 +1,9 @@
 import * as THREE from "three";
-import type { WarehouseLayout } from "../../../types/warehouse";
+import type {
+  RackDescriptor,
+  WarehouseLayout,
+  ZoneDescriptor,
+} from "../../../types/warehouse";
 
 // Internal API/layout coordinates are centimetres. Rendering uses metres.
 export const SCALE_FACTOR = 0.01;
@@ -108,6 +112,119 @@ export function convertApiToWorld(
  * @param z_cm  API z/y coordinate in centimetres
  * @returns     { x, z } in metres, with Z_OFFSET_CM applied
  */
+// ─────────────────────────────────────────────────────────────────────────────
+// Dataset → drawing coordinate mapping
+//
+// RackLayer does NOT render racks at their raw dataset coordinates: each zone's
+// rack rows are re-centred at a stylised "drawing" position
+//   visualCenterX = zone.x_min_cm + zone.x_max_cm / 2 + ZONE_EXTRA_OFFSET
+// and widened to DRAWING_RACK_FULL_WIDTH (880 cm).
+//
+// Picker-route waypoints, heatmap segments, and aisle geometry come from the
+// database in raw dataset coordinates (x ∈ ~[66, 686] cm), so they must be
+// mapped through the SAME transform or they cluster in a corner of the floor.
+//
+// The mapper is piecewise-linear on x, anchored so that each storage zone's
+// dataset x-range [x_min, x_max] lands exactly on its visual rack-row span
+// [visualCenterX − 440, visualCenterX + 440]. y passes through unchanged
+// (rack rows keep their raw y_center_cm).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Visual aisle width used by RackLayer when offsetting the left block. */
+export const ZONE_AISLE_WIDTH = 200;
+
+/** Per-zone x offset applied by RackLayer.calculateRackPositionByZone. */
+export const ZONE_EXTRA_OFFSET: Record<string, number> = {
+  left_upper:  ZONE_AISLE_WIDTH * 2.5,
+  left_lower:  ZONE_AISLE_WIDTH * 2.5,
+  right_lower: DRAWING_RACK_FULL_WIDTH + DRAWING_AISLE_GAP_UNITS,
+};
+
+/**
+ * Visual centre x (drawing cm, pre-mirror) of a zone's rack rows.
+ * MUST stay numerically identical to RackLayer.calculateRackPositionByZone —
+ * RackLayer delegates here so the two cannot drift apart.
+ */
+export function getZoneVisualCenterX(zone: ZoneDescriptor): number {
+  return (
+    zone.x_min_cm + zone.x_max_cm / 2 + (ZONE_EXTRA_OFFSET[zone.zone_key] ?? 0)
+  );
+}
+
+/**
+ * Corridor x positions in dataset cm — LC / CC / RC.
+ * Mirrors LC_X / CC_X / RC_X in simulation/warehouse_graph.py
+ * (confirmed from Support_Points_Navigation.csv).
+ */
+export const CORRIDOR_X_CM: readonly number[] = [66, 403, 686];
+
+export type DatasetXMapper = (x_cm: number) => number;
+
+/**
+ * Build a piecewise-linear mapper from dataset x (cm) to drawing x (cm).
+ *
+ * Each storage block's TRUE dataset extent maps onto its visual rack-row
+ * span [center − 440, center + 440]. Extents are taken from rack geometry
+ * (x_center_cm ± x_span_cm / 2), NOT zone bounds — zones include corridor
+ * padding that storage locations never reach (left zone ends at x = 403 but
+ * the last column ends at 368; the right block starts at 403, not 434).
+ * Anchoring to zone bounds compresses/shifts heat planes and routes
+ * relative to the rendered carton columns.
+ *
+ * Values between blocks are interpolated (covers the CC corridor);
+ * values outside (LC, RC, depot) extrapolate with the adjacent block's
+ * scale. Returns the identity function when zones are unavailable.
+ */
+export function buildDatasetToDrawingX(
+  zones: readonly ZoneDescriptor[],
+  racks: readonly RackDescriptor[] = [],
+): DatasetXMapper {
+  const left  = zones.find((z) => z.zone_key === "left_upper")
+             ?? zones.find((z) => z.zone_key === "left_lower");
+  const right = zones.find((z) => z.zone_key === "right_lower");
+  if (!left || !right) return (x) => x;
+
+  const half = DRAWING_RACK_FULL_WIDTH / 2;
+  const cL = getZoneVisualCenterX(left);
+  const cR = getZoneVisualCenterX(right);
+
+  // True dataset extent of a block from rack geometry; zone bounds fallback.
+  const extent = (
+    block: "left" | "right",
+    fallback: readonly [number, number],
+  ): readonly [number, number] => {
+    let min = Infinity;
+    let max = -Infinity;
+    for (const r of racks) {
+      if (r.block !== block) continue;
+      min = Math.min(min, r.x_center_cm - r.x_span_cm / 2);
+      max = Math.max(max, r.x_center_cm + r.x_span_cm / 2);
+    }
+    return min < max ? [min, max] : fallback;
+  };
+
+  const [lMin, lMax] = extent("left",  [left.x_min_cm,  left.x_max_cm]);
+  const [rMin, rMax] = extent("right", [right.x_min_cm, right.x_max_cm]);
+
+  // Anchor points sorted by dataset x: (dataset x, drawing x)
+  const anchors: ReadonlyArray<readonly [number, number]> = [
+    [lMin, cL - half],
+    [lMax, cL + half],
+    [rMin, cR - half],
+    [rMax, cR + half],
+  ];
+
+  return (x: number): number => {
+    // Find bracketing segment; extrapolate at the ends.
+    let i = 0;
+    while (i < anchors.length - 2 && x > anchors[i + 1][0]) i++;
+    const [x0, d0] = anchors[i];
+    const [x1, d1] = anchors[i + 1];
+    const slope = x1 !== x0 ? (d1 - d0) / (x1 - x0) : 1;
+    return d0 + (x - x0) * slope;
+  };
+}
+
 export function convertNavToWorld(
   x_cm: number,
   z_cm: number,
